@@ -110,7 +110,10 @@ update done. A non-zero status is retried; more than five in a row, or no reply,
   v2.00 packages); only `Preset.bin`, `FS.bin` and the accepted model id differ. `Preset.bin` is where the model
   is stated: logo, id and name, factory patches.
 - **`FS.bin`** (3 MB, the file system with the effects) is in the package and MD5-checked, but no step writes it.
-  This fits the report below that editing the effect list in an updater changed nothing.
+  This fits the report below that editing the effect list in an updater changed nothing. On the A1 tested it
+  sits at flash `0x102000..0x400000`, behind the pedal's settings and patches (`0xC0000..0x102000`): the flash is
+  4 MB, and the bootloader's read, erase and write messages reach all of it (one empty block there was written
+  and erased again). `backup` and `restore` handle the first 768 KB only.
 - Both images start with `TIPA` and contain TI SYS/BIOS strings; the bootloader's version is its last 4 bytes.
 
 # Research notes: what's publicly known

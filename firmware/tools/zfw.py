@@ -323,7 +323,10 @@ class Stock:
         return re.sub(r"[^a-z0-9]+", "", self.model.lower()) + "-" + self.version
 
     @classmethod
-    def load(cls, path: Optional[str | Path] = None, base: Optional[str | Path] = None) -> "Stock":
+    def load(cls, path: Optional[str | Path] = None, base: Optional[str | Path] = None,
+             program: Optional[str | Path] = None) -> "Stock":
+        """The stock image at path. With program, its main program and version block are replaced by those
+        of that other stock image: bootloader and preset region, which make the model, stay the pedal's."""
         if path is None:
             found = sorted(BACKUPS_DIR.glob("*.bin")) if BACKUPS_DIR.is_dir() else []
             if len(found) != 1:
@@ -332,7 +335,16 @@ class Stock:
                               + (f" ({len(found)} backups in {BACKUPS_DIR})" if found else ""))
             path = found[0]
         image = read_image(path)
-        return cls(image, find_base(image, base), str(path))
+        if program is None:
+            return cls(image, find_base(image, base), str(path))
+        find_base(image)  # the pedal's own image must be a stock one too
+        donor = read_image(program)
+        regions = find_base(donor, base).regions
+        mixed = bytearray(image)
+        for name in ("main", "main_info"):
+            start, size = regions[name]
+            mixed[start:start + size] = donor[start:start + size]
+        return cls(bytes(mixed), find_base(bytes(mixed), base), f"{path}, with the main program of {program}")
 
 
 # ------------------------------------------------------------------ the main program as editable memory
@@ -1438,7 +1450,7 @@ def port(old: "Stock", image: bytes, work: Path) -> tuple[Base, str]:
 
 
 def load_inputs(args) -> Stock:
-    return Stock.load(args.stock, args.base)
+    return Stock.load(args.stock, args.base, args.program)
 
 
 def work_dir(args, stock: Stock) -> Path:
@@ -1607,6 +1619,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Build custom firmware for the Zoom FOUR series.")
     parser.add_argument("--stock", help="the stock firmware: a full flash backup of the pedal (768 KB), or one of "
                         "Zoom's macOS updater packages (default: the only backup in ../zoom-four-updater/backups)")
+    parser.add_argument("--program", help="take the main program from this other stock firmware (same kinds of "
+                        "file): another model's program for the pedal of --stock, which keeps its bootloader, "
+                        "identity and factory patches")
     parser.add_argument("--base", help="description of the stock main program (default: the one in base/ that fits)")
     parser.add_argument("--build-dir", default=str(DEFAULT_BUILD))
     sub = parser.add_subparsers(dest="command", required=True)

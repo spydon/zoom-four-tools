@@ -3,8 +3,8 @@
  * B1X FOUR 2.00. The code behind every name here is the same in both, instruction for instruction; only
  * the addresses differ. Those are in the base folder, and the build passes the right ones to the linker.
  * Everything here was read out of the disassembly, and the names are descriptions, not Zoom's.
- * On a pedal, only loading code into the mod area has been tried (A1 FOUR, 2026-12-15); none of
- * these functions has been called from a mod on hardware yet.
+ * Run on a pedal so far (A1 FOUR, 2026-12-15): check_preset hooked, flash_read, read_model_strap
+ * and model_flags used, by the a1-model mod on the 2.00 program. The rest has not run from a mod.
  *
  * Rules for mod code:
  *  - It runs inside the firmware's tasks, on their stacks (2 KB for most, 16 KB for the main task).
@@ -81,6 +81,17 @@ int gpio_read(int pin);              /* 0 or 1; -1 for a pin outside 0..127 */
 void gpio_write(int pin, int level); /* sets the pin for a nonzero level, clears it for 0 */
 int read_key(int n);                 /* panel key n = 0..6: bits 3..9 of read_switches() */
 int read_footswitch(int n);          /* n = 0 or 1; 0 while pressed */
+
+/* ---- model ------------------------------------------------------------------------------------
+ *
+ * At start-up check_preset() reads the model's name from the preset region (flash 0x32004) and
+ * compares it with the names the program knows. It returns 0 and sets model_flags, or -1 for a
+ * name it does not know ("Preset Error!"), or -2 when the name's X does not fit the pedal
+ * ("Model different.").
+ */
+int check_preset(void);
+int read_model_strap(void);  /* 1 on a pedal with an expression pedal (the X models) */
+extern int model_flags[2];   /* {1 on a bass model, 1 on an X model} */
 
 /* Reads the serial flash; offsets as in the flash layout (0x28000 presets, 0x33000 main program).
    Takes the SPI lock, so only from a task. What the return value means is not established. */

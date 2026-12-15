@@ -4,6 +4,7 @@
 #   make MODS=knob-remap    the base with mods applied: build/<model>-<version>/knob-remap.bin
 #   make STOCK=file ...     which stock firmware: a flash backup of the pedal, or one of Zoom's updater zips
 #                           (default: the only backup in ../zoom-four-updater/backups)
+#   make PROGRAM=file ...   with the main program of that other stock firmware (see "Another model's program")
 #   make toolchain          the cross compiler mods need (about ten minutes, once)
 #   make packages           fetch Zoom's G1/G1X/B1/B1X FOUR v2.00 updaters into ../zoom-four-updater/downloads
 #   make disasm             main.dis, the annotated disassembly of the stock main program
@@ -11,7 +12,8 @@
 
 STOCK ?=
 MODS ?=
-ZFW = python3 tools/zfw.py $(if $(STOCK),--stock $(STOCK))
+PROGRAM ?=
+ZFW = python3 tools/zfw.py $(if $(STOCK),--stock $(STOCK)) $(if $(PROGRAM),--program $(PROGRAM))
 
 DOWNLOADS = ../zoom-four-updater/downloads
 ZOOM = https://zoomcorp.com/documents

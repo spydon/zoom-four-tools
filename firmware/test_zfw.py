@@ -497,6 +497,57 @@ class G1ModTest(ModTests, unittest.TestCase):
     path = G1
 
 
+class OtherProgramTest(Stock, unittest.TestCase):
+    """Another model's main program for a pedal (zfw.py --program): the 2.00 program for the A1."""
+
+    path = A1
+
+    @classmethod
+    def setUpClass(cls):
+        if not G1.exists():
+            raise unittest.SkipTest(f"no stock firmware at {G1}")
+        super().setUpClass()
+        cls.a1, cls.g1 = cls.stock, zfw.Stock.load(G1)
+        cls.stock = zfw.Stock.load(A1, program=G1)
+        cls.base, cls.dump = cls.stock.base, cls.stock.image
+
+    def test_only_the_program_is_the_other_models(self):
+        self.assertEqual((self.stock.model, self.stock.version, self.stock.label), ("A1 FOUR", "2.00", "a1four-2.00"))
+        self.assertEqual(self.base.id, self.g1.base.id)
+        for region, source in (("boot", self.a1), ("preset", self.a1), ("main", self.g1), ("main_info", self.g1)):
+            with self.subTest(region):
+                self.assertEqual(self.base.region(self.dump, region), self.base.region(source.image, region))
+        self.assertEqual(self.build().image, self.dump)
+
+    def test_both_images_must_be_stock(self):
+        changed = bytearray(self.g1.image)
+        changed[self.base.regions["main"][0] + 0x100] ^= 1
+        for name, image in (("pedal", self.a1.image), ("program", bytes(changed))):
+            (self.work / name).write_bytes(image)
+        with self.assertRaisesRegex(zfw.FwError, "no base describes"):
+            zfw.Stock.load(self.work / "pedal", program=self.work / "program")
+        with self.assertRaisesRegex(zfw.FwError, "no base describes"):
+            zfw.Stock.load(self.work / "program", program=self.work / "pedal")
+
+    @need_tools
+    def test_a1_model(self):
+        mod = zfw.Mod.load("a1-model")
+        result = self.build(mod)
+        entry = self.base.symbols["check_preset"]
+        before, after = self.firmware(), result.firmware
+        for old, new in zip(before.sections, after.sections):
+            changed = {old.address + i for i in range(len(old.data)) if old.data[i] != new.data[i]}
+            self.assertTrue(changed <= set(range(entry, entry + 4)), old.name)
+        self.assertEqual(zfw.decode_callp(entry, after.u32(entry)), (result.mod_symbols["a1_check_preset"], "a3"))
+        blob = bytes(after.sections[-1].data)
+        self.assertIn(b"A1 FOUR\0", blob)
+        self.assertIn(b"A1X FOUR\0", blob)
+        for region in ("boot", "preset", "main_info"):
+            self.assertEqual(self.base.region(result.image, region), self.base.region(self.dump, region))
+        with self.assertRaisesRegex(zfw.FwError, "is written for"):  # the A1's own program knows its name
+            zfw.build(self.a1.base, self.a1.image, [mod], self.work / "a1")
+
+
 class FamilyTest(unittest.TestCase):
     """What holds across the models."""
 

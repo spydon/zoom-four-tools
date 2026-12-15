@@ -10,8 +10,12 @@ or from Zoom's updater; this folder holds addresses, hashes, tools and mod sourc
 - The base firmware builds identical to stock (same SHA-256) for all five models.
 - **On an A1 FOUR, `noop` was flashed and the pedal ran as before.** So the bootloader loads a main program
   with an extra section, the mod area is usable RAM, and build and `restore` work there.
-- No hook or patch has run on a pedal yet. **Nothing has touched a G1 or B1**: that base comes from Zoom's
-  updater images and from matching code with the A1's.
+- **The 2.00 program ran on that A1** with the `a1-model` mod ([Another model's program](#build)): reported
+  to work fine. So hooks work on a pedal (this one starts with `callp __c6xabi_push_rts`), the 2.00 base is
+  right where the mod uses it (`check_preset`, `flash_read`, `read_model_strap`, `model_flags`, mod area),
+  and 2.00 runs on A1 hardware. In the pedal's own data it only appended selected-patch records; no patch
+  was rewritten. The pedal is back on stock 1.01, because 2.00 has no anti-feedback.
+- `knob-remap` and the other two kinds of hook have not run on a pedal. **Nothing has touched a G1 or B1.**
 - Everything below was read from the images, no board was opened. "Inferred" marks what was not seen
   directly.
 
@@ -44,6 +48,16 @@ make test
 Output is `build/<model>-<version>/<name>.bin`, a full flash image for that model; it differs from stock
 only in the main program region. Builds start from stock; an image that already has mods is refused.
 A backup of your own pedal (`zoom_four_updater.py backup`) is the better input: it is also your way back.
+
+**Another model's program.** `--program FILE` (`make PROGRAM=file`) builds with the main program and version
+block of another stock firmware; bootloader and preset region (identity, factory patches) stay those of
+`--stock`. Zoom has no 2.00 for the A1; this builds one, with the mod that makes 2.00 accept the A1's name.
+Against 1.01 it adds the looper's pre/post position and a changed RHYTHM screen, and lacks anti-feedback,
+which in the A1 program is some 35 functions of its own (scan task, signal code, calls from the screens):
+
+```sh
+make PROGRAM=../zoom-four-updater/downloads/G1_FOUR_v2.00_Mac_E.zip MODS=a1-model   # build/a1four-2.00/a1-model.bin
+```
 
 Each build is checked: the stock image must match a base (hashes of bootloader and main program); with no
 mods the result must equal stock; the result is re-read the way the bootloader reads it and must give
@@ -118,10 +132,9 @@ offsets); the exact chip is not identified.
   runs from RAM.
 - **RAM:** L2 256 KB at `0x11800000`, L1D 32 KB at `0x11F00000`, SDRAM at `0xC0000000`: 8 MB (inferred from
   the controller settings below), seen again at `0xC8000000`.
-- **Flash:** serial NOR on SPI0, 50 MHz, commands `05`, `06`, `D8` seen; the driver takes offsets up to
-  8 MB and works in 4 KB sectors. `0x00000..0xC0000` is the firmware; the 3 MB file system (`FS.bin` in the
-  updaters, never written by them) is elsewhere. One G1 FOUR teardown reports a 4 MB Macronix MX25L3273E,
-  which would hold both.
+- **Flash:** serial NOR on SPI0, 50 MHz, commands `05`, `06`, `D8` seen; the driver works in 4 KB sectors.
+  4 MB (read on the A1: addresses repeat from `0x400000`; one G1 FOUR teardown reports a Macronix
+  MX25L3273E). See [Flash layout](#flash-layout).
 - **Audio:** 44.1 kHz (inferred from buffer sizes: 529200 = 3 s × 44100 × 4 bytes).
 
 | Peripheral (base)                                                 | Use                                                                                                                                   |
@@ -150,12 +163,18 @@ both builds (a test compares):
 
 ## Flash layout
 
-| Flash              | Content                                                                         |
-| ------------------ | ------------------------------------------------------------------------------- |
-| `0x00000..0x28000` | bootloader (AIS image, 126900 bytes); its version `1.00` in the last 4 bytes    |
-| `0x28000..0x33000` | preset region, next table                                                       |
-| `0x33000..0xBF000` | main program (AIS image), `FF` behind it                                        |
-| `0xBF000..0xC0000` | version (`1.01`, `2.00`) at `+0xFE0`, `Zoom Corporation` at `+0xFF0`, else `FF` |
+| Flash                | Content                                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0x00000..0x28000`   | bootloader (AIS image, 126900 bytes); its version `1.00` in the last 4 bytes                                                                                                                                                                                                                                                                                                                                |
+| `0x28000..0x33000`   | preset region, next table                                                                                                                                                                                                                                                                                                                                                                                   |
+| `0x33000..0xBF000`   | main program (AIS image), `FF` behind it                                                                                                                                                                                                                                                                                                                                                                    |
+| `0xBF000..0xC0000`   | version (`1.01`, `2.00`) at `+0xFE0`, `Zoom Corporation` at `+0xFF0`, else `FF`                                                                                                                                                                                                                                                                                                                             |
+| `0xC0000..0x102000`  | the pedal's own data ("E2P emulation"), as read from the A1. `0xC0000`: an index of 24-byte entries from `+0x24` (`7FFFFFFF`, id, flash address, `BFFFFFFF`, `DFFFFFFF`, 0), appended; the newest entry of an id counts. Ids 0..49: patch slot 1..50, a 736-byte `PTCF` chunk; 50: 20 bytes of settings; 51: the selected patch, 4 bytes. The records are written downward from `0xE1000`; the rest is `FF` |
+| `0x102000..0x400000` | file system, the size of the updaters' `FS.bin` (which no update step writes): starts `55 AA 00 01`; 4 KB blocks with a 6-byte header (two block numbers, length) and up to 4090 bytes of a file: effects (`ZDLF`), drum samples, `.BDL`, `.ZT2`                                                                                                                                                            |
+
+The bootloader's read, erase and write messages reach the whole 4 MB (on the A1: all of it read, one empty
+block at `0xC5000` written and erased again). `zoom_four_updater.py backup` and `restore` cover the first
+768 KB only; a main program may rewrite what is behind it, so read that too before an experiment.
 
 | Preset region | Content                                                                                      |
 | ------------- | -------------------------------------------------------------------------------------------- |
@@ -336,16 +355,18 @@ expects exactly the other base. Add a test class for a new base at the end of `t
 The chip's part number, codec and display controller; what the unidentified pins and I2C0 connect to;
 which physical key and knob is which number, and which knob direction is positive; the screen handlers
 behind `get_ui_event`; how the expression pedal's value gets from the A/D converter to a parameter; how
-the service screens open; the file system's format and place in the flash.
+the service screens open; the file system's directory format; whether the patch readers check which
+model a patch is for (the patch header's fifth word: 16 G1, 32 G1X, 64 B1, 128 B1X, 256 A1; 2.00 writes
+it from `model_flags`).
 
 ## Files
 
-| Path                           | What                                                                                         |
-| ------------------------------ | -------------------------------------------------------------------------------------------- |
-| `base/*.toml`                  | one per stock main program: layout, hashes, sections, RAM, mod area, symbols                 |
-| `tools/zfw.py`                 | the tool (Python 3.11+, standard library; reads updater zips through `../zoom-four-updater`) |
-| `tools/build-toolchain.sh`     | builds the cross toolchain into `toolchain/`                                                 |
-| `sdk/zoom.h`                   | what mod code can call                                                                       |
-| `mods/noop`, `mods/knob-remap` | example mods                                                                                 |
-| `test_zfw.py`                  | tests, run for each base; skipped where a stock image or the toolchain is missing            |
-| `build/`, `toolchain/`         | generated, not in git                                                                        |
+| Path                                            | What                                                                                         |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `base/*.toml`                                   | one per stock main program: layout, hashes, sections, RAM, mod area, symbols                 |
+| `tools/zfw.py`                                  | the tool (Python 3.11+, standard library; reads updater zips through `../zoom-four-updater`) |
+| `tools/build-toolchain.sh`                      | builds the cross toolchain into `toolchain/`                                                 |
+| `sdk/zoom.h`                                    | what mod code can call                                                                       |
+| `mods/noop`, `mods/knob-remap`, `mods/a1-model` | example mods; `a1-model` lets the 2.00 program start on an A1 or A1X                         |
+| `test_zfw.py`                                   | tests, run for each base; skipped where a stock image or the toolchain is missing            |
+| `build/`, `toolchain/`                          | generated, not in git                                                                        |

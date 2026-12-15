@@ -1,0 +1,16 @@
+description = "Lets the G1/B1 2.00 program start on an A1 FOUR or A1X FOUR"
+
+# The 2.00 program knows the names G1 IV, G1X IV, B1 IV and B1X IV and answers anything else with
+# "Preset Error!". With this mod it takes an A1 FOUR for a G1 FOUR and an A1X FOUR for a G1X FOUR: the pedal
+# keeps its identity and factory patches and runs the newer program. Build with the A1's backup as --stock
+# and a 2.00 firmware as --program. Ran on an A1 FOUR on 2026-12-15 and worked.
+#
+# What the 2.00 program does not have: the A1's anti-feedback task. Patches it saves are marked as G1
+# patches (16 in the patch header's fifth word, where the A1's own have 256).
+sources = ["model.c"]
+bases = ["g1b1four-2.00"]
+
+[[hook]]
+function = "check_preset"
+replacement = "a1_check_preset"
+original = "stock_check_preset"
