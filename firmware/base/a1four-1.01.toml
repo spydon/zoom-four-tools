@@ -189,6 +189,24 @@ read_footswitch = 0x1180950C         # int read_footswitch(int n): pin 3 for n =
 lcd_command = 0x118052E0             # probably the display: one byte to SPI0 device 0 with pin 92 low
 lcd_data = 0x11805344                # probably the display: bytes to SPI0 device 0 with pin 92 high
 
+# Audio: the interrupt works on blocks of 16 float samples (see the README)
+audio_swi = 0x11816080               # the audio software interrupt: input stages, the five effect slots, output
+audio_context_stub = 0x11816390      # far-call stub: audio_swi calls audio_context through it before each slot
+audio_context = 0xC01516AC           # void *audio_context(void): what every effect gets as its second argument
+effect_slot = 0xC0151324             # void *effect_slot(int n): &effect_slots[n], n = 0..4 (5: the stage behind them)
+effect_slots = 0x11F03AD0            # one 20-byte entry per slot
+audio_buffer = 0x11F037B0            # float[32]: the block, 16 left then 16 right; mono in both before slot 0
+
+# Screens
+ui_mode = 0xC0129000                 # int ui_mode(void): 0 while editing, not 0 on the main screen
+ui_screen = 0xC0158C00               # int ui_screen(void): 0..7, the screen that gets the events in mode 0
+
+# The OUTPUT screen (Lo, MID, Hi, MVOL), which a knob opens from the main screen
+output_knob = 0xC0130920             # void output_knob(struct ui_event *): knob n changes parameter n
+output_lo_value_stub = 0xC0171160    # far-call stub to the Lo value's getter: only the drawing code uses it
+output_params = 0xC01845C0           # struct ui_param[4]: the four parameters' descriptions
+output_lo_label = 0xC01830E8         # the picture of "Lo": 9 columns, a byte each, bit 0 on top, 6 rows
+
 # Model
 check_preset = 0xC0156C80            # reads the preset region's head and sets model_flags from the model's name
 read_model_strap = 0xC01627CC        # gpio_read(61): 1 on the models with an expression pedal

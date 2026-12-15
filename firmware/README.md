@@ -15,7 +15,13 @@ or from Zoom's updater; this folder holds addresses, hashes, tools and mod sourc
   right where the mod uses it (`check_preset`, `flash_read`, `read_model_strap`, `model_flags`, mod area),
   and 2.00 runs on A1 hardware. In the pedal's own data it only appended selected-patch records; no patch
   was rewritten. The pedal is back on stock 1.01, because 2.00 has no anti-feedback.
-- `knob-remap` and the other two kinds of hook have not run on a pedal. **Nothing has touched a G1 or B1.**
+- **`pitch-knob` works on that A1**: the OUTPUT screen's first knob shifts the pitch and the screen shows
+  the semitones. So the audio path is as [Audio](#audio) says, code can run in the audio interrupt, and
+  hooks on far-call stubs work. (A first version took event 25 where `ui_mode()` and `ui_screen()` are 0:
+  that is the effect edit screen, and the first knob went dead exactly there.) Its ±24 range and the
+  `Pit` label have not run yet.
+- `knob-remap` and the kinds of hook that move instructions have not run on a pedal. **Nothing has touched
+  a G1 or B1.**
 - Everything below was read from the images, no board was opened. "Inferred" marks what was not seen
   directly.
 
@@ -80,6 +86,8 @@ cd ../zoom-four-updater
 - `tools/zfw.py check IMAGE` shows what an image changes and which model it is for.
 - Order of tests on a pedal: `noop` (done on the A1), then `knob-remap` as shipped: the four knobs act
   mirrored, which shows that hooks work and that the knob path below is right.
+- `pitch-knob`: turn a knob on the main screen; the OUTPUT screen shows the semitones where Lo was and the
+  first knob changes them.
 
 ## Mods
 
@@ -112,15 +120,21 @@ bytes = "5aea1301"
   address (B3) and arguments alone: the replacement is a C function with the original's signature. The
   displaced instructions go to a 64-byte trampoline in the mod area that jumps back; that is `original`.
 
-  | Function entry                                       | Example        | Moved to the trampoline                                         |
-  | ---------------------------------------------------- | -------------- | --------------------------------------------------------------- |
-  | `callp __c6xabi_push_rts,a3` (most larger functions) | `get_ui_event` | nothing: it sets A3 and jumps to the callee                     |
-  | 32-bit instructions                                  | `knob_post`    | the first instruction or parallel group                         |
-  | a pair of 16-bit instructions                        | `knob_take`    | the pair; the fetch packet header then marks the word as 32-bit |
+  | Function entry                                       | Example              | Moved to the trampoline                                         |
+  | ---------------------------------------------------- | -------------------- | --------------------------------------------------------------- |
+  | `callp __c6xabi_push_rts,a3` (most larger functions) | `get_ui_event`       | nothing: it sets A3 and jumps to the callee                     |
+  | 32-bit instructions                                  | `knob_post`          | the first instruction or parallel group                         |
+  | a pair of 16-bit instructions                        | `knob_take`          | the pair; the fetch packet header then marks the word as 32-bit |
+  | a far-call stub, not a function                      | `audio_context_stub` | nothing, and no trampoline: see below                           |
 
   Not hookable: functions over 4 MB from the mod area (all of internal RAM, `0x118xxxxx`: `post_event`,
   `knob_add`, `gpio_read`), entries that start with a branch or PC-relative instruction, entries other code
   jumps into, functions that loop to their first instruction. Hook a caller or patch instead.
+
+  Code in internal RAM reaches the SDRAM through far-call stubs, and a stub can be hooked: its constant
+  becomes the replacement's address, `original` is the function it led to, and only the callers that use
+  this stub are redirected (`zfw.py refs FUNCTION` lists stubs and their users). This is how mod code gets
+  into the audio interrupt, and how to change one caller's view of a function.
 
 ## Hardware
 
@@ -271,6 +285,25 @@ software interrupts `g_Swi_AudioProcess`, `g_Swi_EDMA`, `g_Swi_UsbInterrupt`; `H
 `E2PEmulation`, `EDMA`, `FFS`, `FileSearch`, `FxEdit`, `LCDUpdate`, `MIDI`, `PcAsync`, `PopUpTimer`,
 `RepeatEvent`, `SetI2C0`, `SyncI2C0`, `SetSPI`, `SyncTxSPI0`, `SyncRxSPI0`, `SyncTxSPI1`, `SyncRxSPI1`.
 
+### Audio
+
+- `audio_swi` (`g_Swi_AudioProcess`, priority 15, in internal RAM) handles one block: **16 samples as
+  floats**, in `audio_buffer` (`float[32]`: left, then right; L1D RAM). 44.1 kHz by Zoom's specifications,
+  so 2756 blocks a second.
+- A block, in order: input stages; A1 only: anti-feedback; a stage that scales the 16 input samples by a
+  gain and copies them to the right half (**the signal is mono until the first effect**); the five effect
+  slots; the stage behind them; output gains; output; `knob_decode`.
+- For slot *n* = 0..4 it calls `effect_slot(n)` (the slot's 20-byte entry in `effect_slots`),
+  `audio_context()` (a table of buffer pointers and functions, the same for every slot), then the slot's
+  function from a table with (entry, context). The slots are skipped while the word at DP+404 is set.
+  An effect's audio function (the first one in its `.ZD2`, e.g. `Fx_DYN_SlowATTCK`) takes the block from
+  the context's second word, which is `audio_buffer`, and its own data from the entry's words 1 to 3.
+- Both calls go through far-call stubs. A hook on `audio_context_stub` runs before each slot with the
+  slot's entry as argument: `pitch-knob` shifts `audio_buffer` when that is `effect_slots` itself (a
+  delay line with two cross-faded taps, `shift.c`, tested on the computer).
+  Other code calls `audio_context` directly or through another stub and is not affected.
+- Not known: the context table's fields, the slot entry's fields, how much time a block has left.
+
 ### Input: keys, knobs, events
 
 - The 16 ms task reads the keys (`read_switches`) and posts, for each changed bit *n*, event `5 + 2n` or
@@ -295,9 +328,21 @@ software interrupts `g_Swi_AudioProcess`, `g_Swi_EDMA`, `g_Swi_UsbInterrupt`; `H
 
 Where to change what a knob does: hook `get_ui_event` (sees every event before any screen: renumber,
 rescale, swallow, invent; what `knob-remap` does), `knob_take` (the step count for everyone) or `knob_post`
-(the event). What a screen does with "knob 2 turned by 3" is in the handlers the main loop calls next
-(`0xC0134ED0`, `0xC0135128`; `0xC0134ACC`, `0xC0134D04` in 2.00): not mapped, and where the two builds
-differ most.
+(the event). What a screen does with "knob 2 turned by 3" is in the handlers the main loop calls next:
+if `ui_mode()` is 0, the handler of screen `ui_screen()` (0..7, 0 at power-on; a table of eight), else one
+handler for the other modes (`0xC0134ED0`, `0xC0135128`; `0xC0134ACC`, `0xC0134D04` in 2.00). Not mapped
+further, and where the two builds differ most. Seen on the A1: mode and screen are 0 while an effect is
+edited, and the mode is not 0 on the main screen.
+
+**The OUTPUT screen** (Lo, MID, Hi, MVOL) opens when a knob is turned on the main screen. A turn while it
+shows goes to `output_knob(ev)`: knob *n* changes parameter *n* through a getter and a setter in internal
+RAM, limited to 0..100 (MVOL 120); then the screen is drawn again. The drawing code gets each value through
+its own far-call stub (`output_lo_value_stub` is Lo's; nothing else uses them) and prints Lo, MID and Hi
+less 50. `output_params` describes the four (44 bytes each: number, name at +12, maximum at +24, getter
+at +32, setter at +36) and is handed to a routine with the title `OUTPUT`. `pitch-knob` takes the first
+knob in `output_knob` and answers for the Lo value with its semitones + 50. The names on the screen are
+pictures, not text (renaming the parameter in `output_params` changed nothing): one byte a column, bit 0 on
+top, 6 rows; `output_lo_label` is Lo's, 9 columns, which the mod replaces by `Pit`.
 
 ### Model check
 
@@ -353,8 +398,8 @@ expects exactly the other base. Add a test class for a new base at the end of `t
 ## Not known yet
 
 The chip's part number, codec and display controller; what the unidentified pins and I2C0 connect to;
-which physical key and knob is which number, and which knob direction is positive; the screen handlers
-behind `get_ui_event`; how the expression pedal's value gets from the A/D converter to a parameter; how
+which physical key and knob is which number, and which knob direction is positive; which screen and
+mode number is which, and the screen handlers behind `get_ui_event`; how to draw on the display from a mod; how the expression pedal's value gets from the A/D converter to a parameter; how
 the service screens open; the file system's directory format; whether the patch readers check which
 model a patch is for (the patch header's fifth word: 16 G1, 32 G1X, 64 B1, 128 B1X, 256 A1; 2.00 writes
 it from `model_flags`).
@@ -368,5 +413,6 @@ it from `model_flags`).
 | `tools/build-toolchain.sh`                      | builds the cross toolchain into `toolchain/`                                                 |
 | `sdk/zoom.h`                                    | what mod code can call                                                                       |
 | `mods/noop`, `mods/knob-remap`, `mods/a1-model` | example mods; `a1-model` lets the 2.00 program start on an A1 or A1X                         |
+| `mods/pitch-knob`                               | the OUTPUT screen's first knob shifts the pitch of every patch by semitones, in place of Lo  |
 | `test_zfw.py`                                   | tests, run for each base; skipped where a stock image or the toolchain is missing            |
 | `build/`, `toolchain/`                          | generated, not in git                                                                        |

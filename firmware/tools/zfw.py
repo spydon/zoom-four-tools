@@ -698,6 +698,7 @@ class Hook:
     moved: list[Insn] = field(default_factory=list)
     resume: int = 0
     stock: bytes = b""
+    target: int = 0  # kind s: where the stub went
 
 
 def plan_hook(fw: Firmware, hook: Hook, listing: dict[int, Insn], all_insns: Iterable[Insn]) -> list[int]:
@@ -707,6 +708,11 @@ def plan_hook(fw: Firmware, hook: Hook, listing: dict[int, Insn], all_insns: Ite
     A function is entered with its return address in B3 and A3 free, so the entry becomes
     ``callp .S1 replacement,a3``. That is one 32-bit word; three kinds of entry can make room for it:
 
+    s  the address is not a function but one of the linker's far-call stubs (``mvk/mvkh b31; b b31``), which
+       code in the internal RAM uses to reach a function in the SDRAM: the stub's constant becomes the
+       replacement's address. Only the callers that go through this stub are redirected, no trampoline is
+       needed, and the original is the function itself. This is the way to hook a call made by code that
+       is too far from the mod area for a direct call, such as the audio interrupt;
     a  the function starts with a call that returns through A3 (``callp __c6xabi_push_rts,a3``): the
        trampoline repeats that call by other means;
     b  it starts with ordinary 32-bit instructions: they move to the trampoline;
@@ -725,6 +731,11 @@ def plan_hook(fw: Firmware, hook: Hook, listing: dict[int, Insn], all_insns: Ite
     word = fw.u32(entry)
     compact = header is not None and (header >> (21 + index)) & 1
 
+    stub = far_stubs([listing[at] for at in (entry, entry + 4, entry + 8) if at in listing])
+    if not compact and entry in stub:
+        hook.kind, hook.resume, hook.moved, hook.target = "s", entry + 8, [], stub[entry]
+        hook.stock = fw.read(entry, 8)
+        return []
     if not compact and decode_callp(entry, word) is not None:
         target, register = decode_callp(entry, word)
         if register != "a3":
@@ -788,6 +799,9 @@ def plan_hook(fw: Firmware, hook: Hook, listing: dict[int, Insn], all_insns: Ite
 
 def apply_hook(fw: Firmware, hook: Hook, replacement: int) -> None:
     entry = hook.address
+    if hook.kind == "s":
+        fw.write(entry, struct.pack("<2I", *mvk(31, True, replacement)), f"hook {hook.name}")
+        return
     fw.write(entry, struct.pack("<I", callp_a3(entry, replacement)), f"hook {hook.name}")
     if hook.kind == "c":
         index = (entry & 0x1F) // 4
@@ -806,6 +820,11 @@ def verify_hook(hook: Hook, replacement: int, listing: dict[int, Insn]) -> None:
         return FwError(f"hook {hook.name}: the built image does not disassemble as intended ({why})")
 
     site = listing.get(hook.address)
+    if hook.kind == "s":
+        stub = far_stubs([listing[at] for at in range(hook.address, hook.address + 12, 4) if at in listing])
+        if stub.get(hook.address) != replacement:
+            raise fail(f"the stub reads '{site.text if site else 'nothing'}'")
+        return
     if site is None or site.plain != f"callp .S1 0x{replacement:08x},a3":
         raise fail(f"entry reads '{site.text if site else 'nothing'}'")
     code = []
@@ -1009,7 +1028,7 @@ def build(base: Base, dump: bytes, mods: Sequence[Mod], work: Path) -> Build:
         listing = {insn.address: insn for insn in insns}
         trampolines = bytearray()
         for number, hook in enumerate(hooks):
-            hook.trampoline = area + number * TRAMPOLINE_SIZE
+            hook.trampoline = area + len(trampolines)
             words = plan_hook(fw, hook, listing, insns)
             trampolines += struct.pack(f"<{len(words)}I", *words)
             for other in hooks[:number]:
@@ -1018,7 +1037,7 @@ def build(base: Base, dump: bytes, mods: Sequence[Mod], work: Path) -> Build:
             if hook.original:
                 if hook.original in symbols:
                     raise FwError(f"hook {hook.name}: the name {hook.original} is already taken")
-                symbols[hook.original] = hook.trampoline
+                symbols[hook.original] = hook.target if hook.kind == "s" else hook.trampoline
     else:
         trampolines = bytearray()
 
@@ -1374,8 +1393,20 @@ def port(old: "Stock", image: bytes, work: Path) -> tuple[Base, str]:
         pages = (base.symbols["__TI_STATIC_BASE"], page) if page is not None else None
     symbols: dict[str, int] = {}
     remarks: dict[str, str] = {}
+    old_stubs, new_stubs = far_stubs(old_insns), far_stubs(new_insns)
     for name, address in base.symbols.items():
         found, how = carried(address, code, votes, pages)
+        if address in old_stubs:
+            # Stubs all read alike, so pairing by code can pick a neighbour: go by where the stub leads, among
+            # the stubs of the section that was the old one's.
+            leads, _how = carried(old_stubs[address], code, votes, pages)
+            was = base.section_info.get(stock_fw.find(address).address, {}).get("name")
+            same = [stub for stub, target in new_stubs.items() if target == leads
+                    and any(info.get("name") == was and info["address"] <= stub < info["address"] + len(section.data)
+                            for section in sections for info in [section_info[section.address]]
+                            if section.address <= stub < section.end)]
+            found, how = (same[0], "the far-call stub to the same function") if len(same) == 1 else \
+                (None, f"a far-call stub; {len(same)} lead to the same function in the section that was {was}")
         remarks[name] = how
         if found is not None:
             symbols[name] = found

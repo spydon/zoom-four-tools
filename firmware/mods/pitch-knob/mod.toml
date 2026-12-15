@@ -1,0 +1,32 @@
+description = "The OUTPUT screen's first knob shifts the pitch of the input, a semitone a step, in place of Lo"
+
+# A pitch shifter that is always there, whatever the patch holds: it works on the input before the first
+# effect. The OUTPUT screen (turn a knob on the main screen) shows it where Lo was, in semitones; the
+# output's Lo setting stays what it is. At 0 semitones the signal passes unchanged and without delay.
+sources = ["pitch.c", "shift.c"]
+
+[defines]
+PITCH_RANGE = "24"    # semitones up and down, at most 24
+
+# A knob was turned on the OUTPUT screen.
+[[hook]]
+function = "output_knob"
+replacement = "pitch_output_knob"
+original = "stock_output_knob"
+
+# The OUTPUT screen's drawing code asks for the Lo value, through this stub.
+[[hook]]
+function = "output_lo_value_stub"
+replacement = "pitch_output_value"
+
+# The screen's label is a picture, 9 columns of 6 dots (a byte a column, bit 0 on top): "Lo" becomes "Pit".
+[[patch]]
+address = "output_lo_label"
+expect = "3f2020200018242418"
+bytes = "3f0906003a00043f24"
+
+# The audio interrupt asks for audio_context() before each effect slot, through this stub.
+[[hook]]
+function = "audio_context_stub"
+replacement = "pitch_audio_context"
+original = "stock_audio_context"

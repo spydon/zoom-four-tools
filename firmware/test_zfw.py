@@ -6,8 +6,13 @@ packages in ../zoom-four-updater/downloads ("make packages" fetches them); every
 for each base and skipped where its firmware is missing.
 """
 
+import cmath
+import ctypes
+import math
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -360,6 +365,52 @@ class ModTests(Stock):
         blob = bytes(result.firmware.sections[-1].data)
         self.assertIn(bytes([4, 3, 2, 1]), blob)
 
+    def test_pitch_knob(self):
+        """Hooks on far-call stubs: the stub's constant changes, nothing else, and no trampoline."""
+        result = self.build(zfw.Mod.load("pitch-knob"))
+        symbols = self.base.symbols
+        entry, value, audio = symbols["output_knob"], symbols["output_lo_value_stub"], symbols["audio_context_stub"]
+        label = symbols["output_lo_label"]
+        self.assert_only_these_changed(result, set(range(entry, entry + 4)) | set(range(value, value + 8))
+                                       | set(range(audio, audio + 8)) | set(range(label, label + 9)))
+        # the label's picture: a byte a column, bit 0 on top
+        picture = result.firmware.read(label, 9)
+        self.assertEqual(["".join(".#"[column >> row & 1] for column in picture) for row in range(6)],
+                         ["##.....#.",
+                          "#.#.#..#.",
+                          "#.#...###",
+                          "##..#..#.",
+                          "#...#..#.",
+                          "#...#..##"])
+        self.assertEqual({hook.name: hook.kind for hook in result.hooks},
+                         {"output_knob": "a", "output_lo_value_stub": "s", "audio_context_stub": "s"})
+        for stub, replacement in ((value, "pitch_output_value"), (audio, "pitch_audio_context")):
+            words = struct.unpack("<4I", result.firmware.read(stub, 16))
+            self.assertEqual(words[:2], zfw.mvk(31, True, result.mod_symbols[replacement]))
+            self.assertEqual(words[2:], (zfw.B_B31, zfw.NOP5))
+        self.assertEqual(result.mod_symbols["stock_audio_context"], symbols["audio_context"])
+        # one trampoline (output_knob's), then the code
+        area = self.base.mod_area[0]
+        self.assertEqual(result.mod_symbols["stock_output_knob"], area)
+        self.assertEqual(min(address for name, address in result.mod_symbols.items()
+                             if name.startswith(("pitch_", "shift_"))), area + zfw.TRAMPOLINE_SIZE)
+
+    def test_output_screen(self):
+        """What pitch-knob relies on: the first parameter is Lo, and the stub leads to its getter."""
+        fw = self.firmware()
+        data = {run: data for run, size, data in zfw.cinit_records(fw) if data is not None}
+        table = self.base.symbols["output_params"]
+        run = next(run for run, block in data.items() if run <= table < run + len(block))
+        params = [struct.unpack_from("<11I", data[run], table - run + 44 * n) for n in range(4)]
+        self.assertEqual([p[0] for p in params], [0, 1, 2, 3])
+        names = [bytes(fw.read(p[3], 5)).split(b"\0")[0] for p in params]
+        self.assertEqual(names, [b"Lo", b"MID", b"Hi", b"MVOL"])
+        self.assertEqual([p[6] for p in params], [100, 100, 100, 120])
+        stub = self.base.symbols["output_lo_value_stub"]
+        self.assertEqual(struct.unpack("<2I", fw.read(stub, 8)), zfw.mvk(31, True, params[0][8]))
+        self.assertEqual(struct.unpack("<2I", fw.read(self.base.symbols["audio_context_stub"], 8)),
+                         zfw.mvk(31, True, self.base.symbols["audio_context"]))
+
     def test_each_kind_of_entry(self):
         result = self.build(self.mod("kinds", KINDS_TOML, k_c=KINDS_C))
         kinds = {hook.name: hook for hook in result.hooks}
@@ -546,6 +597,93 @@ class OtherProgramTest(Stock, unittest.TestCase):
             self.assertEqual(self.base.region(result.image, region), self.base.region(self.dump, region))
         with self.assertRaisesRegex(zfw.FwError, "is written for"):  # the A1's own program knows its name
             zfw.build(self.a1.base, self.a1.image, [mod], self.work / "a1")
+
+
+@unittest.skipUnless(shutil.which("cc"), "no C compiler for this computer")
+class PitchShiftTest(unittest.TestCase):
+    """The pitch-knob mod's shifter, compiled for this computer and fed a sine in the firmware's blocks."""
+
+    RATE, FRAMES = 44100, 16
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="zfw-test-")
+        source = zfw.MODS_DIR / "pitch-knob" / "shift.c"
+        library = Path(cls.tmp.name) / "shift.so"
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(library), str(source)], check=True)
+        cls.lib = ctypes.CDLL(str(library))
+        cls.state_size = 4096 * 4 + 8
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_shifter(self, signal: list[float], semitones: int) -> list[float]:
+        state = ctypes.create_string_buffer(self.state_size)
+        out = []
+        for start in range(0, len(signal) - self.FRAMES + 1, self.FRAMES):
+            block = (ctypes.c_float * self.FRAMES)(*signal[start:start + self.FRAMES])
+            self.lib.shift_block(state, block, self.FRAMES, semitones)
+            out += list(block)
+        return out
+
+    def sine(self, hertz: float, seconds: float = 1.0) -> list[float]:
+        return [math.sin(2 * math.pi * hertz * n / self.RATE) for n in range(int(seconds * self.RATE))]
+
+    SPECTRUM = 16384
+
+    def pitch(self, signal: list[float]) -> float:
+        """The strongest frequency in the end of the signal, in hertz (to RATE / SPECTRUM = 2.7 Hz)."""
+        size = self.SPECTRUM
+        tail = signal[-size:]
+        data = [complex(v * (0.5 - 0.5 * math.cos(2 * math.pi * n / size))) for n, v in enumerate(tail)]
+        bits = size.bit_length() - 1
+        data = [data[int(format(n, f"0{bits}b")[::-1], 2)] for n in range(size)]
+        span = 2
+        while span <= size:
+            turn = cmath.exp(-2j * math.pi / span)
+            for start in range(0, size, span):
+                factor = 1
+                for n in range(start, start + span // 2):
+                    low, high = data[n], data[n + span // 2] * factor
+                    data[n], data[n + span // 2] = low + high, low - high
+                    factor *= turn
+            span *= 2
+        return max(range(1, size // 2), key=lambda n: abs(data[n])) * self.RATE / size
+
+    def test_zero_semitones_changes_nothing(self):
+        signal = self.sine(440.0, 0.2)
+        self.assertEqual(self.run_shifter(signal, 0), [ctypes.c_float(v).value for v in signal[:len(signal) // 16 * 16]])
+
+    def test_each_interval(self):
+        signal = self.sine(330.0)
+        self.assertAlmostEqual(self.pitch(signal), 330.0, delta=3)
+        for semitones in (-24, -12, -7, -1, 1, 5, 12, 24):
+            with self.subTest(semitones):
+                out = self.run_shifter(signal, semitones)
+                ratio = 2 ** (semitones / 12)
+                # A sine comes out as lines one splice rate apart around the new pitch (the splices do not
+                # meet in phase): the strongest one is at most that far from it.
+                splices = abs(1 - ratio) * self.RATE / 2048
+                self.assertAlmostEqual(self.pitch(out), 330.0 * ratio, delta=splices + 3)
+                self.assertLess(max(abs(v) for v in out), 1.05)
+                level = math.sqrt(sum(v * v for v in out[len(out) // 2:]) / (len(out) // 2))
+                self.assertGreater(level, 0.45)  # a sine's is 0.707: the splices cost some, not most
+
+    def test_a_tone_that_fits_the_window_comes_out_pure(self):
+        """16 periods in a window, 8 between the two taps: all splices meet in phase, the pitch is exact."""
+        hertz = 16 * self.RATE / 2048
+        for semitones in (-24, -12, 7, 12, 24):
+            with self.subTest(semitones):
+                out = self.run_shifter(self.sine(hertz), semitones)
+                self.assertAlmostEqual(self.pitch(out), hertz * 2 ** (semitones / 12), delta=3)
+                level = math.sqrt(sum(v * v for v in out[len(out) // 2:]) / (len(out) // 2))
+                self.assertAlmostEqual(level, 0.707, delta=0.02)
+
+    def test_out_of_range_is_limited(self):
+        signal = self.sine(330.0, 0.5)
+        self.assertEqual(self.run_shifter(signal, 40), self.run_shifter(signal, 24))
+        self.assertEqual(self.run_shifter(signal, -40), self.run_shifter(signal, -24))
 
 
 class FamilyTest(unittest.TestCase):
