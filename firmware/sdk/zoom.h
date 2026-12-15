@@ -91,7 +91,7 @@ int read_footswitch(int n);          /* n = 0 or 1; 0 while pressed */
  * it fetches audio_context() through a far-call stub (audio_context_stub), and a hook on that stub
  * is how a mod gets to run inside the interrupt: its replacement receives the slot's entry, so
  * `slot == effect_slots` means "before the first effect", when audio_buffer holds the input, the
- * same in left and right. Code there runs 2756 times a second and must be short.
+ * same in left and right. Full scale is 1.0. Code there runs 2756 times a second and must be short.
  */
 #define AUDIO_FRAMES 16
 #define AUDIO_RATE 44100
@@ -113,9 +113,10 @@ int ui_screen(void); /* 0..7: which screen the main loop gives events to in mode
  *
  * Turning a knob on the main screen opens it: Lo, MID, Hi, MVOL, one for each knob. A turn while it
  * shows goes to output_knob(), which changes parameter `ev->code - EV_KNOB`; then the screen is drawn
- * again. The drawing code fetches the four values through four far-call stubs (output_lo_value_stub is
- * the first) and shows Lo, MID and Hi as value - 50. The names on the screen are pictures
- * (output_lo_label), not the names in output_params.
+ * again. The drawing code fetches the four values through four far-call stubs (output_lo_value_stub,
+ * output_mid_value_stub, output_hi_value_stub are the first three) and shows Lo, MID and Hi as
+ * value - 50. The names on the screen are pictures (output_lo_label, ...), not the names in
+ * output_params.
  */
 struct ui_param {
     int number;

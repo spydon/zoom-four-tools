@@ -209,9 +209,13 @@ ui_screen = 0xC0156E80               # int ui_screen(void): 0..7, the screen tha
 
 # The OUTPUT screen (Lo, MID, Hi, MVOL), which a knob opens from the main screen
 output_knob = 0xC012F900             # void output_knob(struct ui_event *): knob n changes parameter n
-output_lo_value_stub = 0xC016F380    # far-call stub to the Lo value's getter: only the drawing code uses it
+output_lo_value_stub = 0xC016F380    # far-call stubs to the getters of Lo, MID and Hi: only the drawing code
+output_mid_value_stub = 0xC016F370   #   uses them
+output_hi_value_stub = 0xC016F360
 output_params = 0xC0182B00           # struct ui_param[4]: the four parameters' descriptions
-output_lo_label = 0xC0181770         # the picture of "Lo": 9 columns, a byte each, bit 0 on top, 6 rows
+output_lo_label = 0xC0181770         # the pictures of "Lo", "Mid" and "Hi": 9, 12 and 7 columns, a byte each,
+output_mid_label = 0xC01816C0        #   bit 0 on top, 6 rows
+output_hi_label = 0xC0181888
 
 
 # Model

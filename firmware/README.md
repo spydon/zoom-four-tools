@@ -15,11 +15,11 @@ or from Zoom's updater; this folder holds addresses, hashes, tools and mod sourc
   right where the mod uses it (`check_preset`, `flash_read`, `read_model_strap`, `model_flags`, mod area),
   and 2.00 runs on A1 hardware. In the pedal's own data it only appended selected-patch records; no patch
   was rewritten. The pedal is back on stock 1.01, because 2.00 has no anti-feedback.
-- **`pitch-knob` works on that A1**: the OUTPUT screen's first knob shifts the pitch and the screen shows
-  the semitones. So the audio path is as [Audio](#audio) says, code can run in the audio interrupt, and
-  hooks on far-call stubs work. (A first version took event 25 where `ui_mode()` and `ui_screen()` are 0:
-  that is the effect edit screen, and the first knob went dead exactly there.) Its ±24 range and the
-  `Pit` label have not run yet.
+- **`pitch-knob` works on that A1**: on the OUTPUT screen the first three knobs set a pitch shifter, its
+  feedback and a ring modulator, under their own names. So the audio path is as [Audio](#audio) says,
+  code can run in the audio interrupt (with 51 KB of the mod area in use), and hooks on far-call stubs and
+  patches of the screen's pictures work. (A first version took event 25 where `ui_mode()` and
+  `ui_screen()` are 0: that is the effect edit screen, and the first knob went dead exactly there.)
 - `knob-remap` and the kinds of hook that move instructions have not run on a pedal. **Nothing has touched
   a G1 or B1.**
 - Everything below was read from the images, no board was opened. "Inferred" marks what was not seen
@@ -86,8 +86,8 @@ cd ../zoom-four-updater
 - `tools/zfw.py check IMAGE` shows what an image changes and which model it is for.
 - Order of tests on a pedal: `noop` (done on the A1), then `knob-remap` as shipped: the four knobs act
   mirrored, which shows that hooks work and that the knob path below is right.
-- `pitch-knob`: turn a knob on the main screen; the OUTPUT screen shows the semitones where Lo was and the
-  first knob changes them.
+- `pitch-knob`: turn a knob on the main screen; the OUTPUT screen shows `Pit`, `Fbk`, `RM` and MVOL, and
+  the first three knobs set them (what they do: `mods/pitch-knob/mod.toml`).
 
 ## Mods
 
@@ -288,8 +288,9 @@ software interrupts `g_Swi_AudioProcess`, `g_Swi_EDMA`, `g_Swi_UsbInterrupt`; `H
 ### Audio
 
 - `audio_swi` (`g_Swi_AudioProcess`, priority 15, in internal RAM) handles one block: **16 samples as
-  floats**, in `audio_buffer` (`float[32]`: left, then right; L1D RAM). 44.1 kHz by Zoom's specifications,
-  so 2756 blocks a second.
+  floats**, in `audio_buffer` (`float[32]`: left, then right; L1D RAM). Full scale is 1.0: the input stage
+  multiplies the converter's 32-bit numbers by 2^-31. 44.1 kHz by Zoom's specifications, so 2756 blocks a
+  second.
 - A block, in order: input stages; A1 only: anti-feedback; a stage that scales the 16 input samples by a
   gain and copies them to the right half (**the signal is mono until the first effect**); the five effect
   slots; the stage behind them; output gains; output; `knob_decode`.
@@ -299,8 +300,9 @@ software interrupts `g_Swi_AudioProcess`, `g_Swi_EDMA`, `g_Swi_UsbInterrupt`; `H
   An effect's audio function (the first one in its `.ZD2`, e.g. `Fx_DYN_SlowATTCK`) takes the block from
   the context's second word, which is `audio_buffer`, and its own data from the entry's words 1 to 3.
 - Both calls go through far-call stubs. A hook on `audio_context_stub` runs before each slot with the
-  slot's entry as argument: `pitch-knob` shifts `audio_buffer` when that is `effect_slots` itself (a
-  delay line with two cross-faded taps, `shift.c`, tested on the computer).
+  slot's entry as argument: `pitch-knob` works on `audio_buffer` when that is `effect_slots` itself (a
+  pitch shifter from a delay line with two cross-faded taps, its output fed back 186 ms later, then a
+  ring modulator: `shift.c`, `ring.c`, tested on the computer). It takes 51 KB of the mod area.
   Other code calls `audio_context` directly or through another stub and is not affected.
 - Not known: the context table's fields, the slot entry's fields, how much time a block has left.
 
@@ -340,9 +342,10 @@ RAM, limited to 0..100 (MVOL 120); then the screen is drawn again. The drawing c
 its own far-call stub (`output_lo_value_stub` is Lo's; nothing else uses them) and prints Lo, MID and Hi
 less 50. `output_params` describes the four (44 bytes each: number, name at +12, maximum at +24, getter
 at +32, setter at +36) and is handed to a routine with the title `OUTPUT`. `pitch-knob` takes the first
-knob in `output_knob` and answers for the Lo value with its semitones + 50. The names on the screen are
-pictures, not text (renaming the parameter in `output_params` changed nothing): one byte a column, bit 0 on
-top, 6 rows; `output_lo_label` is Lo's, 9 columns, which the mod replaces by `Pit`.
+three knobs in `output_knob` and answers for the values of Lo, MID and Hi with its own settings + 50.
+The names on the screen are pictures, not text (renaming a parameter in `output_params` changed
+nothing): one byte a column, bit 0 on top, 6 rows; `output_lo_label`, `output_mid_label` and
+`output_hi_label` are 9, 12 and 7 columns, which the mod replaces by `Pit`, `Fbk` and `RM`.
 
 ### Model check
 
@@ -406,13 +409,13 @@ it from `model_flags`).
 
 ## Files
 
-| Path                                            | What                                                                                         |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `base/*.toml`                                   | one per stock main program: layout, hashes, sections, RAM, mod area, symbols                 |
-| `tools/zfw.py`                                  | the tool (Python 3.11+, standard library; reads updater zips through `../zoom-four-updater`) |
-| `tools/build-toolchain.sh`                      | builds the cross toolchain into `toolchain/`                                                 |
-| `sdk/zoom.h`                                    | what mod code can call                                                                       |
-| `mods/noop`, `mods/knob-remap`, `mods/a1-model` | example mods; `a1-model` lets the 2.00 program start on an A1 or A1X                         |
-| `mods/pitch-knob`                               | the OUTPUT screen's first knob shifts the pitch of every patch by semitones, in place of Lo  |
-| `test_zfw.py`                                   | tests, run for each base; skipped where a stock image or the toolchain is missing            |
-| `build/`, `toolchain/`                          | generated, not in git                                                                        |
+| Path                                            | What                                                                                              |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `base/*.toml`                                   | one per stock main program: layout, hashes, sections, RAM, mod area, symbols                      |
+| `tools/zfw.py`                                  | the tool (Python 3.11+, standard library; reads updater zips through `../zoom-four-updater`)      |
+| `tools/build-toolchain.sh`                      | builds the cross toolchain into `toolchain/`                                                      |
+| `sdk/zoom.h`                                    | what mod code can call                                                                            |
+| `mods/noop`, `mods/knob-remap`, `mods/a1-model` | example mods; `a1-model` lets the 2.00 program start on an A1 or A1X                              |
+| `mods/pitch-knob`                               | the OUTPUT screen's first three knobs: pitch shift, its feedback, ring modulator, for every patch |
+| `test_zfw.py`                                   | tests, run for each base; skipped where a stock image or the toolchain is missing                 |
+| `build/`, `toolchain/`                          | generated, not in git                                                                             |

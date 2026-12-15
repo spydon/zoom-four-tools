@@ -32,25 +32,47 @@ static inline float tap(const struct shift *s, float delay)
     return newer + part * (older - newer);
 }
 
-void shift_block(struct shift *s, float *samples, int frames, int semitones)
+/* What comes back is kept under 2/3 of full scale, bent and not cut: the repeats can pile up without
+   end, but not without limit. Small signals pass as they are. */
+static inline float soften(float x)
 {
-    float step;
+    if (x > 1.0f)
+        return 2.0f / 3.0f;
+    if (x < -1.0f)
+        return -2.0f / 3.0f;
+    return x - x * x * x * (1.0f / 3.0f);
+}
+
+void shift_block(struct shift *s, float *samples, int frames, int semitones, int feedback)
+{
+    float step, back;
     int i;
 
     if (semitones < -SHIFT_RANGE)
         semitones = -SHIFT_RANGE;
     if (semitones > SHIFT_RANGE)
         semitones = SHIFT_RANGE;
+    if (feedback < -SHIFT_FEEDBACK)
+        feedback = -SHIFT_FEEDBACK;
+    if (feedback > SHIFT_FEEDBACK)
+        feedback = SHIFT_FEEDBACK;
     step = rate[semitones + SHIFT_RANGE];
+    back = (float)feedback * (1.0f / (SHIFT_FEEDBACK + 1));
 
     for (i = 0; i < frames; i++) {
-        s->line[s->at] = samples[i];
+        float in = samples[i];
+        float out;
+
+        if (feedback != 0)
+            in += back * soften(s->echo[s->echo_at]);
+        s->line[s->at] = in;
+        out = in;
         if (semitones != 0) {
             float first = s->phase;
             float second = first < 0.5f ? first + 0.5f : first - 0.5f;
             float gain = first < 0.5f ? 2.0f * first : 2.0f - 2.0f * first; /* 0 at both ends */
 
-            samples[i] = gain * tap(s, first * SHIFT_WINDOW) + (1.0f - gain) * tap(s, second * SHIFT_WINDOW);
+            out = gain * tap(s, first * SHIFT_WINDOW) + (1.0f - gain) * tap(s, second * SHIFT_WINDOW);
             first += step;
             if (first >= 1.0f)
                 first -= 1.0f;
@@ -58,6 +80,9 @@ void shift_block(struct shift *s, float *samples, int frames, int semitones)
                 first += 1.0f;
             s->phase = first;
         }
+        s->echo[s->echo_at] = out;
+        s->echo_at = (s->echo_at + 1) & (SHIFT_ECHO - 1);
         s->at = (s->at + 1) & (SHIFT_LINE - 1);
+        samples[i] = out;
     }
 }
