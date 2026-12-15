@@ -1,0 +1,96 @@
+/*
+ * What mod code can use of the stock Zoom FOUR series firmware: A1 FOUR 1.01 and the G1, G1X, B1 and
+ * B1X FOUR 2.00. The code behind every name here is the same in both, instruction for instruction; only
+ * the addresses differ. Those are in the base folder, and the build passes the right ones to the linker.
+ * Everything here was read out of the disassembly, and the names are descriptions, not Zoom's.
+ * On a pedal, only loading code into the mod area has been tried (A1 FOUR, 2026-12-15); none of
+ * these functions has been called from a mod on hardware yet.
+ *
+ * Rules for mod code:
+ *  - It runs inside the firmware's tasks, on their stacks (2 KB for most, 16 KB for the main task).
+ *    Keep locals small and do not block.
+ *  - Do not use B14 or B15. The build compiles with -msdata=none so that the compiler never does.
+ *  - Variables are zero or their initial value at every power-on: the bootloader loads the mod area
+ *    afresh each time. Nothing is saved.
+ */
+#ifndef ZOOM_H
+#define ZOOM_H
+
+/* ---- input events ----------------------------------------------------------------------------
+ *
+ * Keys, footswitches and knobs become event codes in one mailbox (g_Mail_Event). Every screen gets
+ * its input by calling get_ui_event(), which waits for the next code and fills in a struct ui_event.
+ */
+
+struct ui_event {
+    int code;  /* EV_... */
+    int prev;  /* code of the event before this one */
+    int value; /* knob: steps turned since the last event, signed; key: 1 pressed, 0 released;
+                  numbered key: 0..4 */
+    int extra; /* 0 for every code looked at so far */
+};
+
+enum {
+    /* 0..4 come from the 16 ms scan task's second input routine (0x11807718), which times presses.
+       Most likely the two footswitches; not mapped. */
+    EV_KEY = 5,     /* 5 + 2*n: panel key n (0..9) went down, 6 + 2*n: it came up.
+                       get_ui_event() turns 11, 13, 15, 17, 19 (keys 3..7) into value 0..4 and drops
+                       their key-up codes: these should be the five numbered keys. Which n is which
+                       key, and whether "down" is really the press, is still to be found on a pedal. */
+    EV_KNOB = 25,   /* 25 + n: knob n (0..3) was turned; value = steps */
+    EV_REPEAT = 29, /* 29 + n: panel key n is being held (every 50 ms after a delay) */
+    EV_NONE = 42,   /* nothing: the wait timed out, or the event was dropped */
+    /* 39, 40, 41, 43 and 44 also exist (43 is posted by the scan task's plug detection, 44 from
+       the MIDI side); not mapped. */
+};
+
+#define WAIT_FOREVER (-1)
+
+/* Waits up to `timeout` system ticks for the next event and describes it in *ev.
+   Called from nine places: the main loop of the main task and the loops of the modal screens. */
+void get_ui_event(struct ui_event *ev, int timeout);
+
+/* Puts an event code in the mailbox. Blocks while the mailbox is full, so not for interrupt code. */
+void post_event(int code);
+
+/* The raw wait: the next event code, or EV_NONE after `timeout` ticks. */
+int wait_event(int timeout);
+
+/* ---- knobs -----------------------------------------------------------------------------------
+ *
+ * The four parameter knobs are rotary encoders. An interrupt routine (knob_decode) follows each
+ * encoder's two pins and calls knob_add(n, +1 or -1) for every step. The scan task looks at
+ * knob_take(n, 0) every 16 ms and calls knob_post(n) when it is not zero; get_ui_event() then
+ * fetches the steps with knob_take(n, 1), which also clears them.
+ */
+extern int knob_delta[4];
+
+void knob_add(int knob, int steps);
+int knob_take(int knob, int clear);
+void knob_post(int knob);
+void knob_clear_all(void);
+
+/* The ten panel keys as bits 0..9, as the scan task reads them. */
+void read_switches(unsigned *bits);
+
+/* ---- pins and flash --------------------------------------------------------------------------
+ *
+ * A pin number is 16 * bank + bit: 61 is GP3[13]. The README lists the pins the firmware uses.
+ */
+int gpio_read(int pin);              /* 0 or 1; -1 for a pin outside 0..127 */
+void gpio_write(int pin, int level); /* sets the pin for a nonzero level, clears it for 0 */
+int read_key(int n);                 /* panel key n = 0..6: bits 3..9 of read_switches() */
+int read_footswitch(int n);          /* n = 0 or 1; 0 while pressed */
+
+/* Reads the serial flash; offsets as in the flash layout (0x28000 presets, 0x33000 main program).
+   Takes the SPI lock, so only from a task. What the return value means is not established. */
+int flash_read(unsigned offset, void *to, unsigned size);
+
+/* ---- SYS/BIOS and C runtime ------------------------------------------------------------------ */
+
+void Task_sleep(unsigned ticks); /* the scan tasks sleep 16 and 50: one tick should be 1 ms */
+unsigned Clock_getTicks(void);
+void *memset(void *to, int value, unsigned size);
+void *memcpy(void *to, const void *from, unsigned size);
+
+#endif

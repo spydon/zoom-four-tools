@@ -85,6 +85,9 @@ MAIN_INFO_VERSION = 0xFE0  # offset inside MAIN_INFO of the version, ASCII like 
 MAIN_INFO_MARK = 0xFF0
 MAIN_INFO_MARK_TEXT = b"Zoom Corporation"
 IMAGE_MAGIC = b"TIPA"  # both the bootloader and the main program start with it
+# Where a flash image says which model it is: the 4-byte id the pedal reports, then the name it displays.
+# Seen in the A1 FOUR backup and in the Preset.bin of the G1, G1X, B1 and B1X FOUR v2.00 packages.
+MODEL_ID_ADDR = PRESET[0] + 0xA000
 
 
 class UpdaterError(Exception):
@@ -885,10 +888,18 @@ def backup_package(image: bytes, name: str) -> Package:
     return package
 
 
+def image_model(image: bytes) -> Optional[bytes]:
+    """The device id a flash image carries, or None when it has none where the known images have theirs."""
+    raw = bytes(image[MODEL_ID_ADDR:MODEL_ID_ADDR + 4])
+    return raw if len(raw) == 4 and raw[0] == GENERIC_ID[0] and raw[1] == 0 and raw[3] == 0 else None
+
+
 def cmd_restore(args) -> int:
     image = Path(args.backup).read_bytes()
     package = backup_package(image, Path(args.backup).name)
-    print(f"Backup: {package.name}, firmware {package.version}")
+    target = image_model(image)
+    print(f"Backup: {package.name}, firmware {package.version}"
+          + (f", {model_name(target)}" if target else ", model not stated"))
     for number, step in enumerate(package.steps, 1):
         print(f"  {number}. {describe_step(package, step)}")
     if args.dry_run:
@@ -903,6 +914,15 @@ def cmd_restore(args) -> int:
         if current != saved:
             raise UpdaterError(f"the pedal's bootloader is {current!r}, the backup was taken with {saved!r}: "
                                "this backup is from another pedal or bootloader. Nothing was written")
+        # The image brings its model's identity and factory patches along, and the A1's main program is not
+        # the G1's and B1's: writing another model's image is refused unless asked for.
+        if target is not None and pedal.device_id not in (target, GENERIC_ID):
+            if not args.any_model:
+                raise UpdaterError(f"this image is for a {model_name(target)}; the connected pedal is a "
+                                   f"{model_name(pedal.device_id)}. Nothing was written (--any-model overrides)")
+            print(f"--any-model: writing a {model_name(target)} image to a {model_name(pedal.device_id)}.")
+        elif pedal.device_id == GENERIC_ID and target is not None:
+            print(f"The pedal does not say which model it is. This image is for a {model_name(target)}.")
         print("About to rewrite the pedal's presets and main program from the backup (the bootloader is kept).")
         print("This is NOT something Zoom's updater does and it has not been tested by Zoom or on your model.")
         confirm("Do not unplug the pedal until this finishes.", "RESTORE", args.yes)
@@ -970,6 +990,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--yes", action="store_true")
     p.add_argument("--no-verify", action="store_true", help="do not read the flash back before finishing")
+    p.add_argument("--any-model", action="store_true",
+                   help="write the image even when it is for another model than the connected pedal")
     p.set_defaults(run=cmd_restore)
     return parser
 

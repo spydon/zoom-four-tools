@@ -1,0 +1,5 @@
+description = "Loads a few bytes into the mod area and changes nothing else"
+
+# The first thing to try on a pedal: if this firmware behaves exactly like the stock one, the bootloader
+# accepts an extra section and the mod area really is unused RAM. On an A1 FOUR it did (2026-12-15).
+sources = ["noop.c"]

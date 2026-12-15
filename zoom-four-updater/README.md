@@ -7,7 +7,8 @@ research notes on what is publicly known about the firmware (compiled 2026-12-15
 
 - **Tested on one A1 FOUR (bootloader 1.00, firmware 1.01), 2026-12-15:** identity, the update-mode query, a full
   `backup` (read twice, identical), a write and an erase of one unused 4 KB block, and a complete `restore` of the
-  pedal's own backup with read-back verification. Erasing 4 KB left the neighbouring blocks untouched.
+  pedal's own backup with read-back verification. Erasing 4 KB left the neighbouring blocks untouched. Also a
+  `restore` of a modified image (`../firmware`'s `noop`), which the pedal then ran.
 - **`update` with an official package has not been run on hardware** (no G1 FOUR here), and the bootloader has
   never been rewritten. `update` uses the same erase and write messages that `restore` proved, on the same
   bootloader image the A1 carries.
@@ -24,19 +25,21 @@ Python 3, standard library only. It talks to the pedal through ALSA raw MIDI (`/
 in the `audio` group or have an ACL on the device). Close Guitar Lab, ToneLib and any other program using the
 pedal first.
 
-| Command | What it does | Writes to the pedal |
-|---|---|---|
-| `inspect PACKAGE` | Shows what an official package would do: images, MD5 check, accepted models, flash steps. | No, no pedal needed |
-| `info` | Sends the standard MIDI identity request and prints model and version. | No |
-| `info --update-mode` | Also asks whether the pedal is in update mode and reads the bootloader version. | No |
-| `update PACKAGE` | Runs the official procedure. `--dry-run` only prints the plan. | **Yes** |
-| `backup FILE` | Reads the 768 KB internal flash twice, compares, saves it and checks the layout. | No |
-| `restore FILE` | Writes a full backup back, bootloader excepted. Not something Zoom's updater does. | **Yes** |
+| Command              | What it does                                                                              | Writes to the pedal |
+| -------------------- | ----------------------------------------------------------------------------------------- | ------------------- |
+| `inspect PACKAGE`    | Shows what an official package would do: images, MD5 check, accepted models, flash steps. | No, no pedal needed |
+| `info`               | Sends the standard MIDI identity request and prints model and version.                    | No                  |
+| `info --update-mode` | Also asks whether the pedal is in update mode and reads the bootloader version.           | No                  |
+| `update PACKAGE`     | Runs the official procedure. `--dry-run` only prints the plan.                            | **Yes**             |
+| `backup FILE`        | Reads the 768 KB internal flash twice, compares, saves it and checks the layout.          | No                  |
+| `restore FILE`       | Writes a full backup back, bootloader excepted. Not something Zoom's updater does.        | **Yes**             |
 
 `PACKAGE` is Zoom's **macOS** updater (`..._Mac_E.zip`, the folder it unpacks to, or the `.app`): unlike the
-Windows `.exe`, it keeps the images as separate files. The G1 FOUR and G1X FOUR v2.00 zips from
-[Zoom's support page](https://zoomcorp.com/en/us/multi-effects/guitar-effects/g1-four-g1x-four/g1g1x-four/) are in
-`downloads/`. The Windows `.exe` embeds the same images byte for byte.
+Windows `.exe`, it keeps the images as separate files. The v2.00 zips are on Zoom's support pages for the
+[G1/G1X FOUR](https://zoomcorp.com/en/us/multi-effects/guitar-effects/g1-four-g1x-four/g1g1x-four/) and the
+[B1/B1X FOUR](https://zoomcorp.com/en/us/multi-effects/bass-effects/b1-four-b1x-four/b1b1x-four-support/);
+`make -C ../firmware packages` fetches the four into `downloads/` (not in git), where the tests look for them.
+The Windows `.exe` embeds the same images byte for byte.
 
 Updating a G1 FOUR:
 
@@ -45,8 +48,8 @@ Updating a G1 FOUR:
 3. `./zoom_four_updater.py update downloads/G1_FOUR_v2.00_Mac_E.zip`, type `UPDATE` when asked.
 4. Wait for "Update complete", then unplug and power on.
 
-If it stops midway, the pedal should stay in update mode (see "validity mark" below): enter update mode again and
-rerun. The exception is the bootloader: it is rewritten only when the package's version differs from the pedal's
+If it stops midway, the main program is left marked invalid (see "validity mark" below): enter update mode again
+with the footswitches and rerun. The exception is the bootloader: it is rewritten only when the package's version differs from the pedal's
 (as Zoom's updater does), and an interruption there cannot be repaired over USB. `--skip-bootloader` never touches
 it.
 
@@ -57,6 +60,13 @@ bootloader's version (`1.00`) in place of the firmware's. Do not install a G1 pa
 by model id, but a pedal that reports the family's generic id cannot be told apart, and the tool then relies on
 your confirmation.
 
+`restore` writes the preset region too, and that region carries the model: at `0x32000` every image has the id
+the pedal reports and the name it shows (`6E 00 0C 00` `G1 IV`, `6E 00 11 00` `A1 FOUR`). `restore` therefore
+refuses an image whose id is not the connected pedal's; `--any-model` overrides, and a pedal reporting the generic
+id is asked for confirmation only. `../firmware` builds such images, for any of the five models. The main
+program checks that name at start-up ("Preset Error!" if it does not know it; the 2.00 program does not know
+the A1's) and against a hardware pin that tells X models from the others: see `../firmware/README.md`.
+
 `update` and `restore` read back everything they wrote before telling the pedal the update is done
 (`--no-verify` skips it). Reads of 256 and 512 bytes work on the A1; a 1024-byte read got no answer.
 
@@ -66,35 +76,39 @@ Read from the G1 FOUR and G1X FOUR v2.00 macOS updaters (`EFX Updater`, Objectiv
 are SysEx, shown without `F0`/`F7`. Numbers are 7-bit groups, little endian; data is 7-bit packed and checksummed
 as in the patch and file protocol (zoom-zt2).
 
-| Message | Meaning | Reply |
-|---|---|---|
-| `7E 00 06 01` | identity request | `7E 00 06 02 52 <id 4> <version 4 ASCII>` |
-| `52 00 6E 01` | can update? | `52 00 6E 00 <status>`, 0 = in update mode |
-| `52 00 6E 60 30 <addr 5> <size 5>` | read flash | `52 00 6E 60 04 30 .. .. <size 2> <packed data> <CRC 5>` |
-| `52 00 6E 0A <addr 5> <size 5>` | erase (timeout 90 s) | `52 00 6E 00 <status>` |
-| `52 00 6E 02 <addr 5> <size 2> <packed data> <CRC 5>` | write, 4096 bytes at a time (timeout 15 s) | `52 00 6E 00 <status>` |
-| `52 00 6E 04` | update done | `52 00 6E 00 <status>` |
+| Message                                               | Meaning                                    | Reply                                                    |
+| ----------------------------------------------------- | ------------------------------------------ | -------------------------------------------------------- |
+| `7E 00 06 01`                                         | identity request                           | `7E 00 06 02 52 <id 4> <version 4 ASCII>`                |
+| `52 00 6E 01`                                         | can update?                                | `52 00 6E 00 <status>`, 0 = in update mode               |
+| `52 00 6E 60 30 <addr 5> <size 5>`                    | read flash                                 | `52 00 6E 60 04 30 .. .. <size 2> <packed data> <CRC 5>` |
+| `52 00 6E 0A <addr 5> <size 5>`                       | erase (timeout 90 s)                       | `52 00 6E 00 <status>`                                   |
+| `52 00 6E 02 <addr 5> <size 2> <packed data> <CRC 5>` | write, 4096 bytes at a time (timeout 15 s) | `52 00 6E 00 <status>`                                   |
+| `52 00 6E 04`                                         | update done                                | `52 00 6E 00 <status>`                                   |
 
 The updater's sequence: identity (the id must be the model's or `6E 00 0B 00`, which every updater accepts), can
 update, read 4 bytes at `0x27FFC` and compare them with the bootloader image, then a fixed table of steps, then
 update done. A non-zero status is retried; more than five in a row, or no reply, aborts.
 
-| Step | Range | Image |
-|---|---|---|
-| erase | `0xBF000..0xC0000` | (validity mark) |
-| erase, write | `0x28000..0x33000` | `Preset.bin` |
+| Step         | Range              | Image                                                    |
+| ------------ | ------------------ | -------------------------------------------------------- |
+| erase        | `0xBF000..0xC0000` | (validity mark)                                          |
+| erase, write | `0x28000..0x33000` | `Preset.bin`                                             |
 | erase, write | `0x00000..0x28000` | `ROM.bin`, the bootloader: only when its version differs |
-| erase, write | `0x33000..0xBF000` | `Main.bin`, the main program |
-| write | `0xBF000..0xC0000` | `MAIN_INFO.bin` |
+| erase, write | `0x33000..0xBF000` | `Main.bin`, the main program                             |
+| write        | `0xBF000..0xC0000` | `MAIN_INFO.bin`                                          |
 
 - **Validity mark.** `MAIN_INFO.bin` is all `FF` except the version (`2.00` at `0xFE0`) and `Zoom Corporation` at
   `0xFF0`. It is erased first and written last, so an interrupted update leaves the main program marked invalid.
-  That the bootloader then stays in update mode is an inference from this order, not something observed.
+  The A1 FOUR's bootloader (the same image as the G1's) was disassembled on 2026-12-15, see `../firmware/README.md`:
+  started without the mark it shows "System Error." and stops. It does not enter update mode by itself; update mode
+  is chosen from the footswitches alone, before the main program is looked at, so it stays reachable.
 - **Erase granularity** is 4 KB or finer (observed on the A1 FOUR).
 - **No signature.** The updater checks its own images against MD5 sums compiled into it, and each block carries a
-  CRC-32. Nothing cryptographic is sent to the pedal. Whether the bootloader checks more than the CRC is unknown.
-- **G1 and G1X share** the bootloader, the main program and `MAIN_INFO.bin`; only `Preset.bin`, `FS.bin` and the
-  accepted model id differ.
+  CRC-32. Nothing cryptographic is sent to the pedal. When starting the main program the bootloader checks the validity mark
+  and nothing else (no checksum, no signature); whether its write command checks more than the CRC is unknown.
+- **G1, G1X, B1 and B1X share** the bootloader, the main program and `MAIN_INFO.bin` (the same files in the four
+  v2.00 packages); only `Preset.bin`, `FS.bin` and the accepted model id differ. `Preset.bin` is where the model
+  is stated: logo, id and name, factory patches.
 - **`FS.bin`** (3 MB, the file system with the effects) is in the package and MD5-checked, but no step writes it.
   This fits the report below that editing the effect list in an updater changed nothing.
 - Both images start with `TIPA` and contain TI SYS/BIOS strings; the bootloader's version is its last 4 bytes.
@@ -113,14 +127,14 @@ Compiled 2026-12-15 from public sources. Nothing in this part has been tested on
 
 ## Community projects
 
-| Project | What it does | Four-series status |
-|---|---|---|
-| [mungewell/zoom-zt2](https://github.com/mungewell/zoom-zt2) | Python scripts to install and remove effects (`.ZD2`) over MIDI SysEx. Works on Linux. | Tested on G1 Four. Expected to work on G1X/B1/B1X Four. A1 Four is only mentioned for its 3000 ms delay limit. |
-| [Barsik-Barbosik/Zoom-Firmware-Editor](https://github.com/Barsik-Barbosik/Zoom-Firmware-Editor) | Java tool that edits the file table inside Zoom's Windows updaters (add, remove or swap effects, replace drum samples). Doesn't change the firmware code. | G1/G1X/B1/B1X Four listed with an asterisk because of `GUARDZDL.ZT2`. A1 Four not listed. |
-| [shooking/ZoomPedalFun](https://github.com/shooking/ZoomPedalFun) | Collection of links to Zoom MIDI docs, editors and related research. | General |
-| [ZD2 ELF Dissection (wiki)](https://github.com/mungewell/zoom-zt2/wiki/ZD2-ELF-Dissection) | Documentation of the ZD2 effect file format. | Applies to ZD2-format pedals |
-| ToneLib-Zoom | Patch editor and backup tool with a native Linux build ([forum thread](https://tonelib.net/forums/posts/25970)). | Works with B1 Four and G1 Four |
-| [repeat98/ZoomMultistompZDL](https://github.com/repeat98/ZoomMultistompZDL) | Builds effects without Zoom's SDK. | MultiStomp (ZDL) only, not compatible with the Four series |
+| Project                                                                                         | What it does                                                                                                                                              | Four-series status                                                                                             |
+| ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| [mungewell/zoom-zt2](https://github.com/mungewell/zoom-zt2)                                     | Python scripts to install and remove effects (`.ZD2`) over MIDI SysEx. Works on Linux.                                                                    | Tested on G1 Four. Expected to work on G1X/B1/B1X Four. A1 Four is only mentioned for its 3000 ms delay limit. |
+| [Barsik-Barbosik/Zoom-Firmware-Editor](https://github.com/Barsik-Barbosik/Zoom-Firmware-Editor) | Java tool that edits the file table inside Zoom's Windows updaters (add, remove or swap effects, replace drum samples). Doesn't change the firmware code. | G1/G1X/B1/B1X Four listed with an asterisk because of `GUARDZDL.ZT2`. A1 Four not listed.                      |
+| [shooking/ZoomPedalFun](https://github.com/shooking/ZoomPedalFun)                               | Collection of links to Zoom MIDI docs, editors and related research.                                                                                      | General                                                                                                        |
+| [ZD2 ELF Dissection (wiki)](https://github.com/mungewell/zoom-zt2/wiki/ZD2-ELF-Dissection)      | Documentation of the ZD2 effect file format.                                                                                                              | Applies to ZD2-format pedals                                                                                   |
+| ToneLib-Zoom                                                                                    | Patch editor and backup tool with a native Linux build ([forum thread](https://tonelib.net/forums/posts/25970)).                                          | Works with B1 Four and G1 Four                                                                                 |
+| [repeat98/ZoomMultistompZDL](https://github.com/repeat98/ZoomMultistompZDL)                     | Builds effects without Zoom's SDK.                                                                                                                        | MultiStomp (ZDL) only, not compatible with the Four series                                                     |
 
 ZDL-format pedals (MultiStomp) and ZD2-format pedals (Four series and later) can't use
 each other's effects.
@@ -149,7 +163,8 @@ That's an inference, not confirmed.
 ### Hardware
 One G1 Four teardown comment in issue #14 identifies a Macronix MX25L3273E 32 Mbit
 SPI flash chip. It was speculated to store which effects are installed. The main
-CPU/DSP has not been publicly documented.
+CPU/DSP has not been publicly documented; what the firmware itself shows (a TI C674x DSP, its peripherals
+and pins) is in `../firmware/README.md`.
 
 ### Newer Four-series pedals
 [zoom-zt2 issue #64](https://github.com/mungewell/zoom-zt2/issues/64) covers the

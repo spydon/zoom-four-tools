@@ -1,0 +1,627 @@
+"""Tests for tools/zfw.py: python3 -m unittest (in this folder).
+
+Three groups: pure ones, ones that need a stock firmware, and ones that also need the cross toolchain.
+The stock firmwares are the A1 FOUR backup in ../zoom-four-updater/backups and Zoom's G1/B1 updater
+packages in ../zoom-four-updater/downloads ("make packages" fetches them); every test that reads one is run
+for each base and skipped where its firmware is missing.
+"""
+
+import re
+import struct
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+import zfw  # noqa: E402
+
+sys.path.insert(0, str(zfw.UPDATER_DIR))
+
+A1 = zfw.BACKUPS_DIR / "a1four-1.01.bin"
+PACKAGES = {model: zfw.UPDATER_DIR / "downloads" / f"{model.replace(' ', '_')}_v2.00_Mac_E.zip"
+            for model in ("G1 FOUR", "G1X FOUR", "B1 FOUR", "B1X FOUR")}
+G1 = PACKAGES["G1 FOUR"]
+HAVE_TOOLS = zfw.tool("gcc") is not None and zfw.tool("objdump") is not None
+need_tools = unittest.skipUnless(HAVE_TOOLS, "no tic6x toolchain")
+
+
+def sample_ais() -> bytes:
+    return zfw.build_ais([
+        zfw.Cmd(zfw.OP_SEQ_READ),
+        zfw.Cmd(zfw.OP_FUNCTION, (0x00020005, 0x11, 0x22)),
+        zfw.Cmd(zfw.OP_LOAD, (0xC0001000, 5), b"hello"),
+        zfw.Cmd(zfw.OP_LOAD, (0xC0002000, 8), b"12345678"),
+        zfw.Cmd(zfw.OP_JUMP_CLOSE, (0xC0001000,)),
+    ])
+
+
+class AisTest(unittest.TestCase):
+    def test_round_trip(self):
+        image = sample_ais()
+        cmds, size = zfw.parse_ais(image + b"\xff" * 64)
+        self.assertEqual(size, len(image))
+        self.assertEqual(zfw.build_ais(cmds), image)
+        self.assertEqual([c.op for c in cmds], [zfw.OP_SEQ_READ, zfw.OP_FUNCTION, zfw.OP_LOAD, zfw.OP_LOAD,
+                                                zfw.OP_JUMP_CLOSE])
+        self.assertEqual(cmds[2].data, b"hello")
+
+    def test_sections_are_padded_to_words(self):
+        image = sample_ais()
+        at = image.index(b"hello")
+        self.assertEqual(image[at:at + 8], b"hello\0\0\0")
+
+    def test_rejects_garbage(self):
+        with self.assertRaises(zfw.FwError):
+            zfw.parse_ais(b"\xff" * 64)
+        with self.assertRaises(zfw.FwError):
+            zfw.parse_ais(struct.pack("<II", zfw.AIS_MAGIC, 0x12345678))
+        with self.assertRaises(zfw.FwError):  # a section longer than the file
+            zfw.parse_ais(struct.pack("<IIII", zfw.AIS_MAGIC, zfw.OP_LOAD, 0xC0000000, 100) + b"abc")
+
+    def test_bootloader_view_matches(self):
+        sections, entry = zfw.bootloader_view(sample_ais() + b"\xff" * 32)
+        self.assertEqual(sections, [(0xC0001000, b"hello"), (0xC0002000, b"12345678")])
+        self.assertEqual(entry, 0xC0001000)
+
+    def test_bootloader_view_sees_what_ais_rules_hide(self):
+        # An operand that equals the load command: the bootloader takes it for a command.
+        image = zfw.build_ais([zfw.Cmd(zfw.OP_FUNCTION, (0x00010005, zfw.OP_JUMP_CLOSE)),
+                               zfw.Cmd(zfw.OP_LOAD, (0xC0001000, 4), b"abcd"),
+                               zfw.Cmd(zfw.OP_JUMP_CLOSE, (0xC0001000,))])
+        sections, _entry = zfw.bootloader_view(image)
+        self.assertEqual(sections, [])
+
+
+class EncodingTest(unittest.TestCase):
+    def test_rle(self):
+        self.assertEqual(zfw.rle_decode(bytes([0x41, 1, 2, 3, 0x41, 0, 0, 0])), bytes([1, 2, 3]))
+        self.assertEqual(zfw.rle_decode(bytes([0x41, 9, 0x41, 7, 0, 0x41, 0, 0, 0])), bytes([9]) + bytes(7))
+        self.assertEqual(zfw.rle_decode(bytes([0x41, 0x41, 2, 0x41, 0, 0, 0])), b"AA")
+        self.assertEqual(zfw.rle_decode(bytes([1, 1, 0, 0x09, 0x40, 0, 1, 0, 0, 0])), bytes(0x940))
+
+    def test_callp_matches_the_firmware(self):
+        # get_ui_event begins with: c0154ccc: 10362010  callp .S1 0xc016fdc0,a3
+        self.assertEqual(zfw.callp_a3(0xC0154CCC, 0xC016FDC0), 0x10362010)
+        self.assertEqual(zfw.decode_callp(0xC0154CCC, 0x10362010), (0xC016FDC0, "a3"))
+        # 11809d30: 10033812  callp .S2 0x1180b6e0,b3
+        self.assertEqual(zfw.decode_callp(0x11809D30, 0x10033812), (0x1180B6E0, "b3"))
+        self.assertIsNone(zfw.decode_callp(0xC0154CD0, 0x0013EA5A))
+
+    def test_callp_backwards_and_range(self):
+        word = zfw.callp_a3(0xC01E4000, 0xC0154CC0)
+        self.assertEqual(zfw.decode_callp(0xC01E4000, word), (0xC0154CC0, "a3"))
+        with self.assertRaises(zfw.FwError):
+            zfw.callp_a3(0x1180AFC0, 0xC01E4000)  # internal RAM to SDRAM
+        with self.assertRaises(zfw.FwError):
+            zfw.callp_a3(0xC0154CCC, 0xC01E4002)
+
+    def test_constants_match_the_firmware(self):
+        # the far-call stub at 0x1180b6c0: 0fc2602a mvk -31552,b31; 0fe00b6a mvkh; b31 = 0xc01684c0
+        self.assertEqual(zfw.mvk(31, True, 0xC01684C0), (0x0FC2602A, 0x0FE00B6A))
+        # c016b798/c016b7a4: [!a0] mvk 21824,a3 / mvkh: without the condition 01aaa028, 01e00b68
+        self.assertEqual(zfw.mvk(3, False, 0xC0165540), (0x01AAA028, 0x01E00B68))
+
+    def test_parse_address(self):
+        symbols = {"f": 0x1000}
+        self.assertEqual(zfw.parse_address(0x20, symbols), 0x20)
+        self.assertEqual(zfw.parse_address("0x20", symbols), 0x20)
+        self.assertEqual(zfw.parse_address("f", symbols), 0x1000)
+        self.assertEqual(zfw.parse_address("f+0x10", symbols), 0x1010)
+        self.assertEqual(zfw.parse_address("f - 4", symbols), 0xFFC)
+        for bad in ("g", "", "f+", "0x10 0x20"):
+            with self.assertRaises(zfw.FwError):
+                zfw.parse_address(bad, symbols)
+
+    def test_elf_round_trip(self):
+        sections = [zfw.Section(0xC0001000, bytearray(b"\1\2\3\4" * 8), ".text", "code"),
+                    zfw.Section(0xC0002000, bytearray(b"data"), ".const", "data")]
+        found, symbols = zfw.read_elf(zfw.write_elf(sections, 0xC0001000, {"start": 0xC0001000, "far": 0x11800000}))
+        self.assertEqual([(n, a, s) for n, a, s, _ in found], [(".text", 0xC0001000, 32), (".const", 0xC0002000, 4)])
+        self.assertEqual(symbols, {"start": 0xC0001000, "far": 0x11800000})
+
+
+class Stock:
+    """Shared set-up for the tests that read a stock firmware; mixed into one TestCase for each."""
+
+    path: Path
+    listing_cache = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not cls.path.exists():
+            raise unittest.SkipTest(f"no stock firmware at {cls.path}")
+        cls.stock = zfw.Stock.load(cls.path)
+        cls.base, cls.dump = cls.stock.base, cls.stock.image
+        cls.tmp = tempfile.TemporaryDirectory(prefix="zfw-test-")
+        cls.work = Path(cls.tmp.name)
+        cls.listing_cache = None
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def listing(self) -> list[zfw.Insn]:
+        """The stock main program, disassembled once for the class."""
+        cls = type(self)
+        if cls.listing_cache is None:
+            fw = self.firmware()
+            elf = self.work / "listing.elf"
+            elf.write_bytes(zfw.write_elf(fw.sections, fw.entry, {}))
+            cls.listing_cache = zfw.disassemble(elf)
+        return cls.listing_cache
+
+    def section(self, name: str) -> zfw.Section:
+        return next(section for section in self.firmware().sections if section.name == name)
+
+    def firmware(self) -> zfw.Firmware:
+        return zfw.Firmware(self.base, self.base.region(self.dump, "main"))
+
+    def mod(self, name: str, toml: str, **sources: str) -> zfw.Mod:
+        folder = self.work / "mods" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "mod.toml").write_text(toml)
+        for file, text in sources.items():
+            (folder / file.replace("_", ".")).write_text(text)
+        return zfw.Mod.load(str(folder))
+
+    def build(self, *mods: zfw.Mod) -> zfw.Build:
+        return zfw.build(self.base, self.dump, mods, self.work / "build")
+
+
+class BaseTests(Stock):
+    def test_base_is_the_backup(self):
+        result = self.build()
+        self.assertEqual(result.image, self.dump)
+
+    def test_boot_images_rebuild_exactly(self):
+        for name in ("main", "boot"):
+            region = self.base.region(self.dump, name)
+            cmds, size = zfw.parse_ais(region)
+            self.assertEqual(zfw.build_ais(cmds), region[:size])
+            self.assertEqual(size, self.base.stock[f"{name}_size"])
+
+    def test_bootloader_would_load_every_section(self):
+        fw = self.firmware()
+        loaded, entry = zfw.bootloader_view(self.base.region(self.dump, "main"))
+        self.assertEqual(loaded, [(s.address, bytes(s.data)) for s in fw.sections])
+        self.assertEqual(entry, self.base.symbols["_c_int00"])
+
+    def test_every_section_is_described(self):
+        fw = self.firmware()
+        self.assertEqual({s.address for s in fw.sections}, set(self.base.section_info))
+
+    def test_a_wrong_backup_is_refused(self):
+        with self.assertRaises(zfw.FwError):
+            zfw.check_dump(self.base, self.dump[:-1])
+        start = self.base.regions["main"][0]
+        damaged = bytearray(self.dump)
+        damaged[start + 0x100] ^= 1
+        with self.assertRaises(zfw.FwError):
+            zfw.check_dump(self.base, bytes(damaged))
+        unmarked = bytearray(self.dump)
+        unmarked[-16:] = b"\xff" * 16
+        with self.assertRaises(zfw.FwError):
+            zfw.check_dump(self.base, bytes(unmarked))
+
+    def test_init_table(self):
+        fw = self.firmware()
+        records = zfw.cinit_records(fw)
+        self.assertEqual(len(records), 38)
+        self.assertTrue(any(run_at == 0xC0000000 and data is None for run_at, _size, data in records))
+        # no variable area reaches into the mod area or into a loaded section
+        area, size = self.base.mod_area
+        for run_at, length, _data in records:
+            self.assertFalse(run_at < area + size and area < run_at + length)
+            for section in fw.sections:
+                self.assertFalse(run_at < section.end and section.address < run_at + length, hex(run_at))
+
+    def test_task_symbols_match_the_task_objects(self):
+        fw = self.firmware()
+        variables = {run_at: data for run_at, _size, data in zfw.cinit_records(fw) if data is not None}
+        table = self.base.symbols["task_objects"]
+        data = variables[table]
+        const = self.section(".const")
+        tasks = [name for name in self.base.symbols if name.startswith("task_") and name != "task_objects"]
+        self.assertIn(len(tasks), (14, 15))
+        for number in range(len(tasks)):
+            words = struct.unpack_from("<18I", data, number * 0x48)
+            at = words[17] - const.address
+            name = bytes(const.data[at:const.data.index(0, at)]).decode()
+            self.assertTrue(name.startswith("g_Task_"), name)
+            self.assertEqual(words[10], self.base.symbols["task_" + name[len("g_Task_"):]], name)
+
+    def test_mod_area_is_untouched_by_the_stock_image(self):
+        fw = self.firmware()
+        area, size = self.base.mod_area
+        for section in fw.sections:
+            self.assertFalse(section.address < area + size and area < section.end)
+        # and no word of the data, loaded or unpacked at start, is an address inside it
+        blocks = [bytes(s.data) for s in fw.sections if s.kind == "data"]
+        blocks += [data for _run, _size, data in zfw.cinit_records(fw) if data is not None]
+        for block in blocks:
+            for (word,) in struct.iter_unpack("<I", block[:len(block) & ~3]):
+                self.assertFalse(area <= word < area + size, hex(word))
+
+    def test_patch(self):
+        mod = self.mod("patch", 'description = "x"\n[[patch]]\naddress = "get_ui_event+4"\n'
+                                'expect = "5aea1300"\nbytes = "5aea1301"\n')
+        result = self.build(mod)
+        changed = [i for i in range(len(self.dump)) if self.dump[i] != result.image[i]]
+        address = self.base.symbols["get_ui_event"] + 7
+        text = self.section(".text")
+        main = self.base.region(self.dump, "main")
+        offset = self.base.regions["main"][0] + main.index(bytes(text.data)) + address - text.address
+        self.assertEqual(changed, [offset])
+        lines = zfw.describe_image(self.base, self.dump, result.image)
+        self.assertTrue(any(f"1 bytes changed at 0x{address:08x}" in line for line in lines), lines)
+
+    def test_patch_refuses_unexpected_bytes(self):
+        mod = self.mod("badpatch", 'description = "x"\n[[patch]]\naddress = "get_ui_event"\n'
+                                   'expect = "00000000"\nbytes = "11111111"\n')
+        with self.assertRaisesRegex(zfw.FwError, "expects 00000000"):
+            self.build(mod)
+
+    def test_overlapping_patches_are_refused(self):
+        one = ('description = "x"\n[[patch]]\naddress = "get_ui_event+4"\nexpect = "5aea1300"\n'
+               'bytes = "5aea1301"\n')
+        two = 'description = "x"\n[[patch]]\naddress = "get_ui_event+6"\nexpect = "1300"\nbytes = "1301"\n'
+        with self.assertRaisesRegex(zfw.FwError, "overlaps"):
+            self.build(self.mod("one", one), self.mod("two", two))
+
+    def test_patch_outside_the_image_is_refused(self):
+        mod = self.mod("far", f'description = "x"\n[[patch]]\naddress = {self.base.mod_area[0]}\n'
+                              'expect = "00"\nbytes = "01"\n')
+        with self.assertRaisesRegex(zfw.FwError, "not inside a loaded section"):
+            self.build(mod)
+
+    def test_mod_file_is_checked(self):
+        with self.assertRaisesRegex(zfw.FwError, "unknown keys"):
+            self.mod("typo", 'description = "x"\nsource = ["a.c"]\n')
+        with self.assertRaisesRegex(zfw.FwError, "does not exist"):
+            self.mod("nofile", 'description = "x"\nsources = ["a.c"]\n')
+        with self.assertRaisesRegex(zfw.FwError, "hook"):
+            self.mod("badhook", 'description = "x"\n[[hook]]\nfunction = "get_ui_event"\n')
+        with self.assertRaises(zfw.FwError):
+            zfw.Mod.load("no-such-mod")
+
+    def test_too_large_a_main_program_is_refused(self):
+        with self.assertRaisesRegex(zfw.FwError, "room"):
+            zfw.compose_flash(self.base, self.dump, bytes(self.base.regions["main"][1] + 4))
+
+
+KINDS_C = """
+#include "zoom.h"
+void stock_get_ui_event(struct ui_event *ev, int timeout);
+void stock_knob_post(int knob);
+int stock_knob_take(int knob, int clear);
+void my_get_ui_event(struct ui_event *ev, int timeout) { stock_get_ui_event(ev, timeout); }
+void my_knob_post(int knob) { stock_knob_post(3 - knob); }
+int my_knob_take(int knob, int clear) { return -stock_knob_take(knob, clear); }
+"""
+
+KINDS_TOML = """
+description = "one hook of each kind"
+sources = ["k.c"]
+[[hook]]
+function = "get_ui_event"
+replacement = "my_get_ui_event"
+original = "stock_get_ui_event"
+[[hook]]
+function = "knob_post"
+replacement = "my_knob_post"
+original = "stock_knob_post"
+[[hook]]
+function = "knob_take"
+replacement = "my_knob_take"
+original = "stock_knob_take"
+"""
+
+
+class ModTests(Stock):
+    def assert_only_these_changed(self, result: zfw.Build, expected: set[int]):
+        stock = {s.address: bytes(s.data) for s in self.firmware().sections}
+        changed = set()
+        for section in result.firmware.sections:
+            if section.address in stock:
+                before = stock[section.address]
+                self.assertEqual(len(before), len(section.data))
+                changed |= {section.address + i for i in range(len(before)) if before[i] != section.data[i]}
+        self.assertTrue(changed <= expected, sorted(map(hex, changed - expected)))
+        self.assertTrue(changed)
+
+    def test_noop_only_adds_a_section(self):
+        result = self.build(zfw.Mod.load("noop"))
+        stock = self.firmware()
+        self.assertEqual([bytes(s.data) for s in result.firmware.sections[:len(stock.sections)]],
+                         [bytes(s.data) for s in stock.sections])
+        added = result.firmware.sections[len(stock.sections):]
+        self.assertEqual([s.address for s in added], [self.base.mod_area[0]])
+        self.assertIn(b"zoom-four-tools mod area", bytes(added[0].data))
+        loaded, entry = zfw.bootloader_view(self.base.region(result.image, "main"))
+        self.assertEqual(len(loaded), len(stock.sections) + 1)
+        self.assertEqual(entry, stock.entry)
+
+    def test_knob_remap(self):
+        result = self.build(zfw.Mod.load("knob-remap"))
+        entry = self.base.symbols["get_ui_event"]
+        self.assert_only_these_changed(result, set(range(entry, entry + 4)))
+        target, register = zfw.decode_callp(entry, result.firmware.u32(entry))
+        self.assertEqual((target, register), (result.mod_symbols["remapped_get_ui_event"], "a3"))
+        area = self.base.mod_area[0]
+        self.assertEqual(result.mod_symbols["stock_get_ui_event"], area)
+        # the trampoline: A3 = the instruction after the entry, then on to what the entry used to call
+        words = struct.unpack("<6I", result.firmware.read(area, 24))
+        self.assertEqual(words[:2], zfw.mvk(3, False, entry + 4))
+        self.assertEqual(words[2:4], zfw.mvk(31, True, self.base.symbols["__c6xabi_push_rts"]))
+        self.assertEqual(words[4:], (zfw.B_B31, zfw.NOP5))
+        # the configured tables made it into the image
+        blob = bytes(result.firmware.sections[-1].data)
+        self.assertIn(bytes([4, 3, 2, 1]), blob)
+
+    def test_each_kind_of_entry(self):
+        result = self.build(self.mod("kinds", KINDS_TOML, k_c=KINDS_C))
+        kinds = {hook.name: hook for hook in result.hooks}
+        self.assertEqual({name: hook.kind for name, hook in kinds.items()},
+                         {"get_ui_event": "a", "knob_post": "b", "knob_take": "c"})
+        take = kinds["knob_take"]
+        header_at = (take.address & ~0x1F) + 28
+        expected = set(range(header_at, header_at + 4))
+        for hook in result.hooks:
+            expected |= set(range(hook.address, hook.address + 4))
+        self.assert_only_these_changed(result, expected)
+        # kind b: the displaced instruction opens the trampoline, the jump goes behind it
+        post = kinds["knob_post"]
+        words = struct.unpack("<5I", result.firmware.read(post.trampoline, 20))
+        self.assertEqual(words[0], struct.unpack("<I", post.stock)[0])
+        self.assertEqual(words[1:3], zfw.mvk(31, True, post.address + 4))
+        # kind c: the word no longer counts as a compact pair, and the pair moved with its header bits
+        index = (take.address & 0x1F) // 4
+        stock_header = self.firmware().u32(header_at)
+        new_header = result.firmware.u32(header_at)
+        self.assertEqual(stock_header >> (21 + index) & 1, 1)
+        self.assertEqual(new_header >> (21 + index) & 1, 0)
+        self.assertEqual(new_header | 1 << (21 + index) | 3 << (2 * index), stock_header | 3 << (2 * index))
+        packet = struct.unpack("<8I", result.firmware.read(take.trampoline, 32))
+        self.assertEqual(packet[0], struct.unpack("<I", take.stock)[0])
+        self.assertEqual(packet[7] >> 28, 0xE)
+        self.assertEqual(packet[7] >> 21 & 0x7F, 1)
+        self.assertEqual(packet[7] >> 14 & 0x7F, stock_header >> 14 & 0x7F)
+        self.assertEqual(take.resume, take.address + 4)
+
+    def hook_mod(self, name: str, function: str, source: str = "void f(void) {}\n") -> zfw.Mod:
+        toml = (f'description = "x"\nsources = ["k.c"]\n[[hook]]\nfunction = {function}\n'
+                'replacement = "f"\n')
+        return self.mod(name, toml, k_c=source)
+
+    def test_hooks_that_cannot_work_are_refused(self):
+        text = self.section(".text")
+        # a function that is only "bnop b3,5": the first one at the start of a fetch packet
+        only_returns = next(insn.address for insn in self.listing()
+                            if insn.plain == "bnop .S2 b3,5" and insn.address % 32 == 0 and insn.address > text.address)
+        cases = {
+            "far": ('"post_event"', "cannot be reached"),        # in internal RAM, 2.8 GB from the mod area
+            "data": ('"task_objects"', "not inside a loaded|not in a code section"),
+            "const": (str(self.section(".const").address), "not in a code section"),
+            "odd": ('"get_ui_event+2"', "not word aligned"),
+            "branch": (str(only_returns), "cannot be moved"),
+            "nosym": ('"no_such_function"', "unknown symbol"),
+        }
+        for name, (function, message) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(zfw.FwError, message):
+                self.build(self.hook_mod(name, function))
+
+    def test_missing_replacement(self):
+        toml = 'description = "x"\n[[hook]]\nfunction = "get_ui_event"\nreplacement = "nowhere"\n'
+        with self.assertRaisesRegex(zfw.FwError, "no function nowhere"):
+            self.build(self.mod("norepl", toml))
+
+    def test_two_mods_cannot_hook_one_function(self):
+        with self.assertRaisesRegex(zfw.FwError, "both hook"):
+            self.build(self.hook_mod("first", '"get_ui_event"'),
+                       self.hook_mod("second", '"get_ui_event"', "void g(void) {}\n"))
+
+    def test_compile_errors_are_reported(self):
+        with self.assertRaisesRegex(zfw.FwError, "compiling"):
+            self.build(self.hook_mod("broken", '"get_ui_event"', "this is not C\n"))
+        with self.assertRaisesRegex(zfw.FwError, "linking"):
+            self.build(self.hook_mod("undefined", '"get_ui_event"',
+                                     "void missing(void);\nvoid f(void) { missing(); }\n"))
+
+    def test_data_page_pointer_is_never_used(self):
+        # Mod variables must be reached by address: B14 belongs to the firmware.
+        source = "int counter;\nint table[4] = {1, 2, 3, 4};\nvoid f(void) { counter += table[counter & 3]; }\n"
+        self.build(self.hook_mod("dp", '"get_ui_event"', source))
+        elf = self.work / "build" / "mod.elf"
+        text = zfw.run([zfw.need_tool("objdump"), "-d", str(elf)], "disassembling")
+        self.assertNotIn("b14", text)
+
+    def test_variables_are_loaded_as_zero(self):
+        source = "static int big[64];\nint f(int i) { return big[i & 63]++; }\n"
+        result = self.build(self.hook_mod("bss", '"get_ui_event"', source))
+        blob = result.firmware.sections[-1].data
+        self.assertGreaterEqual(len(blob), zfw.TRAMPOLINE_SIZE + 256)
+        self.assertEqual(bytes(blob[-256:]), bytes(256))
+
+    def test_mod_area_overflow(self):
+        source = "char huge[70000] = {1};\nvoid f(void) {}\n"
+        with self.assertRaisesRegex(zfw.FwError, "linking"):
+            self.build(self.hook_mod("huge", '"get_ui_event"', source))
+
+    def test_references(self):
+        insns = self.listing()
+        symbols = self.base.symbols
+        calls = [a for a, what in zfw.references(insns, symbols["get_ui_event"]) if what == "call"]
+        self.assertEqual(len(calls), 9)
+        # the main loop sits right before the main task's entry
+        self.assertTrue(any(0 < symbols["task_MainApp"] - call < 0x80 for call in calls), list(map(hex, calls)))
+        takes = [what for _address, what in zfw.references(insns, symbols["knob_take"])]
+        self.assertTrue(any(what.startswith("call via the stub at 0x118") for what in takes), takes)
+        uses = zfw.references(insns, symbols["knob_delta"])
+        self.assertTrue(any(what == "constant in a4" and symbols["knob_clear_all"] <= address < symbols["knob_take"]
+                            for address, what in uses), uses)
+
+    def test_no_code_refers_to_the_mod_area(self):
+        fw = self.firmware()
+        low = fw.sections[-1].end  # everything between the end of the stock image and the effect slots
+        high = self.base.mod_area[0] + self.base.mod_area[1]
+        inside = [(hex(insn.address), kind, hex(address)) for insn, kind, address in zfw.scan(self.listing())
+                  if low < address < high]
+        self.assertEqual(inside, [])
+
+    def test_a_mod_can_be_limited_to_bases(self):
+        other = next(file.stem for file in sorted(zfw.BASE_DIR.glob("*.toml")) if file.stem != self.base.id)
+        self.build(self.mod("mine", f'description = "x"\nbases = ["{self.base.id}"]\n'))
+        with self.assertRaisesRegex(zfw.FwError, "is written for"):
+            self.build(self.mod("theirs", f'description = "x"\nbases = ["{other}"]\n'))
+        with self.assertRaisesRegex(zfw.FwError, "does not have"):
+            self.mod("nobase", 'description = "x"\nbases = ["g9-9.99"]\n')
+
+
+class A1BaseTest(BaseTests, unittest.TestCase):
+    path = A1
+
+
+class G1BaseTest(BaseTests, unittest.TestCase):
+    path = G1
+
+
+@need_tools
+class A1ModTest(ModTests, unittest.TestCase):
+    path = A1
+
+
+@need_tools
+class G1ModTest(ModTests, unittest.TestCase):
+    path = G1
+
+
+class FamilyTest(unittest.TestCase):
+    """What holds across the models."""
+
+    def stocks(self) -> dict[str, zfw.Stock]:
+        found = {model: zfw.Stock.load(path) for model, path in {"A1 FOUR": A1, **PACKAGES}.items() if path.exists()}
+        if not found:
+            self.skipTest("no stock firmware")
+        return found
+
+    def test_each_image_says_which_model_it_is(self):
+        for model, stock in self.stocks().items():
+            with self.subTest(model):
+                self.assertEqual(stock.model, model)
+                self.assertIn(model, stock.base.models)
+                self.assertEqual(stock.version, stock.base.version)
+                self.assertEqual(stock.label, model.replace(" ", "").lower() + "-" + stock.base.version)
+                at = stock.base.regions["preset"][0] + zfw.MODEL_ID
+                names = {"A1 FOUR": b"A1 FOUR"}  # the others show "G1 IV", "B1X IV" and so on
+                self.assertTrue(stock.image[at + 4:].startswith(names.get(model, model[:-5].encode() + b" IV")))
+
+    def test_one_main_program_and_one_bootloader(self):
+        stocks = self.stocks()
+        boots = {stock.base.region(stock.image, "boot") for stock in stocks.values()}
+        self.assertEqual(len(boots), 1)  # A1 from a pedal, the others from Zoom's packages: the same bootloader
+        mains = {model: stock.base.region(stock.image, "main") for model, stock in stocks.items()}
+        self.assertEqual(len({main for model, main in mains.items() if model != "A1 FOUR"} or {b""}), 1)
+        for model, stock in stocks.items():
+            self.assertEqual(stock.base.id, "a1four-1.01" if model == "A1 FOUR" else "g1b1four-2.00", model)
+
+    def test_package_image_is_what_the_updater_writes(self):
+        if not G1.exists():
+            self.skipTest("no G1 FOUR package")
+        import zoom_four_updater as updater
+        package = updater.load_package(G1)
+        image = zfw.read_image(G1)
+        files = dict(package.images)
+        self.assertEqual(image[:0x28000], files["ROM"])
+        self.assertEqual(image[0x28000:0x33000], files["Preset"])
+        self.assertEqual(image[0x33000:0x33000 + len(files["Main"])], files["Main"])
+        self.assertEqual(image[0x33000 + len(files["Main"]):0xBF000].strip(b"\xff"), b"")
+        self.assertEqual(image[0xBF000:], files["MAIN_INFO"])
+        self.assertEqual(updater.check_backup(image), [])
+
+    def test_unknown_firmware_is_refused(self):
+        stock = next(iter(self.stocks().values()))
+        changed = bytearray(stock.image)
+        changed[stock.base.regions["main"][0] + 0x100] ^= 1
+        with self.assertRaisesRegex(zfw.FwError, "no base describes this firmware"):
+            zfw.find_base(bytes(changed))
+        with self.assertRaisesRegex(zfw.FwError, "neither"):
+            zfw.read_image(Path(__file__))
+        with self.assertRaisesRegex(zfw.FwError, "no such file"):
+            zfw.read_image("no-such-file.bin")
+
+    def test_a_given_base_must_fit(self):
+        stocks = self.stocks()
+        if "A1 FOUR" not in stocks or "G1 FOUR" not in stocks:
+            self.skipTest("needs both firmwares")
+        with self.assertRaisesRegex(zfw.FwError, "does not fit"):
+            zfw.find_base(stocks["A1 FOUR"].image, zfw.BASE_DIR / "g1b1four-2.00.toml")
+
+    def test_both_programs_use_the_same_pins(self):
+        """The pin numbers in the README's table: what each build passes to gpio_read and gpio_write.
+        (read_key picks its pin in another register: 24, 26, 37, 38, 86 and 0 are not seen this way.)"""
+        reads = {2, 3, 4, 5, 6, 27, 55, 56, 57, 58, 59, 61, 65, 66, 67, 68, 78, 93}
+        writes = {1, 18, 20, 21, 25, 28, 29, 30, 39, 42, 48, 50, 56, 64, 77, 83, 84, 90, 91, 92}
+        if not zfw.tool("objdump"):
+            self.skipTest("no objdump")
+        with tempfile.TemporaryDirectory(prefix="zfw-test-") as tmp:
+            for model, stock in self.stocks().items():
+                if model not in ("A1 FOUR", "G1 FOUR"):
+                    continue
+                fw = zfw.Firmware(stock.base, stock.base.region(stock.image, "main"))
+                elf = Path(tmp) / "pins.elf"
+                elf.write_bytes(zfw.write_elf(fw.sections, fw.entry, {}))
+                insns = zfw.disassemble(elf)
+                at = {insn.address: number for number, insn in enumerate(insns)}
+                for name, expected in (("gpio_read", reads), ("gpio_write", writes)):
+                    pins = set()
+                    for site, what in zfw.references(insns, stock.base.symbols[name]):
+                        if what.startswith("call"):  # the pin is loaded right next to the call
+                            near = insns[at[site] - 2:at[site] + 3]
+                            pins |= {int(m.group(1)) for insn in near
+                                     if (m := re.search(r"mvk \.\w+ (\d+),a4$", insn.plain))
+                                     and int(m.group(1)) < 128}
+                    with self.subTest(f"{model} {name}"):
+                        self.assertEqual(pins, expected)
+
+    def test_bases_name_the_same_things(self):
+        bases = {base.id: base for base in zfw.known_bases()}
+        a1, g1 = bases["a1four-1.01"], bases["g1b1four-2.00"]
+        self.assertEqual(set(a1.symbols) - set(g1.symbols), {"task_AntiFeedbackScan"})
+        self.assertEqual(set(g1.symbols) - set(a1.symbols), set())
+        self.assertEqual(a1.regions, g1.regions)
+        self.assertEqual(a1.stock["boot_sha256"], g1.stock["boot_sha256"])
+        # everything the SDK header declares exists in both
+        header = (zfw.SDK_DIR / "zoom.h").read_text()
+        for name in ("get_ui_event", "post_event", "wait_event", "knob_delta", "knob_add", "knob_take", "knob_post",
+                     "knob_clear_all", "read_switches", "gpio_read", "gpio_write", "read_key", "read_footswitch",
+                     "flash_read", "Task_sleep", "Clock_getTicks", "memset", "memcpy"):
+            self.assertIn(name, header)
+            self.assertIn(name, a1.symbols)
+            self.assertIn(name, g1.symbols)
+
+    @need_tools
+    def test_porting_one_base_gives_the_other(self):
+        stocks = self.stocks()
+        if "A1 FOUR" not in stocks or "G1 FOUR" not in stocks:
+            self.skipTest("needs both firmwares")
+        with tempfile.TemporaryDirectory(prefix="zfw-test-") as tmp:
+            for old, new in (("A1 FOUR", "G1 FOUR"), ("G1 FOUR", "A1 FOUR")):
+                with self.subTest(f"{old} to {new}"):
+                    draft, text = zfw.port(stocks[old], stocks[new].image, Path(tmp) / old.replace(" ", ""))
+                    known = stocks[new].base
+                    self.assertEqual(draft.symbols, {name: address for name, address in known.symbols.items()
+                                                     if name in stocks[old].base.symbols})
+                    self.assertEqual(draft.cinit, known.cinit)
+                    self.assertEqual(draft.stock, known.stock)
+                    self.assertEqual({a: i["kind"] for a, i in draft.section_info.items()},
+                                     {a: i["kind"] for a, i in known.section_info.items()})
+                    self.assertNotIn("# NOTE", text)
+                    parsed = tomllib.loads(text)
+                    self.assertEqual(parsed["symbols"], draft.symbols)
+                    self.assertEqual(parsed["models"], [new])
+
+
+if __name__ == "__main__":
+    unittest.main()

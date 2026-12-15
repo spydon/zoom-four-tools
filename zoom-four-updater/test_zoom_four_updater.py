@@ -273,6 +273,30 @@ class BackupRestore(unittest.TestCase):
                 self.run_cli(other, ["restore", file, "--yes"])
             self.assertEqual(other.log, [])
 
+    def test_restore_refuses_another_models_image(self):
+        import tempfile
+        image = self.flash()
+        image[z.MODEL_ID_ADDR:z.MODEL_ID_ADDR + 9] = bytes([0x6E, 0, 0x0C, 0]) + b"G1 IV"
+        self.assertEqual(z.image_model(bytes(image)), bytes([0x6E, 0, 0x0C, 0]))
+        self.assertIsNone(z.image_model(bytes(self.flash())))
+        blank = bytearray(image)
+        blank[0x28000:0xC0000] = b"\x00" * (0xC0000 - 0x28000)
+        with tempfile.TemporaryDirectory() as tmp:
+            file = str(Path(tmp) / "g1.bin")
+            Path(file).write_bytes(image)
+            bass = FakePedal(device_id=bytes([0x6E, 0, 0x0E, 0]), flash=blank)
+            with self.assertRaisesRegex(z.UpdaterError, "for a G1 FOUR; the connected pedal is a B1 FOUR"):
+                self.run_cli(bass, ["restore", file, "--yes"])
+            self.assertEqual(bass.log, [])
+            code, out = self.run_cli(bass, ["restore", file, "--yes", "--any-model"])
+            self.assertEqual((code, bass.flash), (0, image))
+            self.assertIn("--any-model: writing a G1 FOUR image to a B1 FOUR", out)
+            for device in (0x0C, 0x0B):  # the same model, and a pedal that does not know what it is
+                fake = FakePedal(device_id=bytes([0x6E, 0, device, 0]), flash=blank)
+                code, out = self.run_cli(fake, ["restore", file, "--yes"])
+                self.assertEqual((code, fake.flash), (0, image))
+            self.assertIn("does not say which model it is. This image is for a G1 FOUR", out)
+
     def test_verification_catches_a_bad_write(self):
         image = self.flash()
         package = z.backup_package(bytes(image), "x")

@@ -1,0 +1,207 @@
+# Zoom G1 FOUR, G1X FOUR, B1 FOUR and B1X FOUR, firmware 2.00 (bootloader 1.00): what tools/zfw.py needs to
+# know about the stock image. Addresses and hashes only; the firmware itself comes from a backup of your own
+# pedal or from Zoom's updater.
+# The four models run the same main program: Main.bin is byte for byte the same file in Zoom's four v2.00
+# updaters. What makes a pedal one model or another is the preset region (see ../README.md).
+# This file was carried over from a1four-1.01.toml with 'zfw.py port' on 2026-12-15 (119421 of the A1
+# program's 122933 instructions are in this one too) and then checked by hand; a test repeats the port and
+# compares. Nothing here was read from a G1 or B1 pedal: the images are those of Zoom's updater packages.
+
+name = "Zoom G1/G1X/B1/B1X FOUR 2.00"
+version = "2.00"
+models = ["G1 FOUR", "G1X FOUR", "B1 FOUR", "B1X FOUR"]
+
+# The 768 KB internal flash: [offset, size] of each region.
+[flash]
+size = 0xC0000
+boot = [0x00000, 0x28000]       # bootloader, a TI AIS boot image
+preset = [0x28000, 0x0B000]     # factory patches and their descriptions
+main = [0x33000, 0x8C000]       # main program, a TI AIS boot image
+main_info = [0xBF000, 0x01000]  # version at +0xFE0, "Zoom Corporation" at +0xFF0
+
+# How the stock images are recognised: size and SHA-256 of each boot image, without the 0xFF padding after it.
+[stock]
+main_size = 0x78764
+main_sha256 = "43060686fce75e175a217194ab1be3aeffe0be7d59f9d3df4181d41b9d3cc5a7"
+boot_size = 0x1EFB4
+boot_sha256 = "a73ea511acc5b1973434da042cd8c61b3aea9dba76bdc4efed754463cf79ddac"
+
+# The main program's C runtime init table (TI EABI .cinit records: load address, run address).
+[cinit]
+start = 0xC0186EF4
+end = 0xC0187024
+
+# RAM that nothing in the stock firmware uses, where mod code is loaded.
+# The main program's part of the SDRAM is 0xC0000000..0xC01F4000 and its last section ends at 0xC0187024;
+# the rest up to 0xC01F4000 is not loaded, not cleared at start and not referenced by any code or data.
+# The mod area is the top 64 KB of that, as far as possible from where the stock image ends.
+[mod_area]
+address = 0xC01E4000
+size = 0x10000
+
+# The RAM of the DSP (a TI C674x; SYS/BIOS names the platform "primus", the C6745/C6747/OMAP-L137 family).
+# The internal sizes are the chip family's. The SDRAM size is inferred: the boot image sets up 4 banks of
+# 16-bit words with 8 column bits, and the firmware uses 0xC87B5000.. next to buffers ending at 0xC079B8F0,
+# which only fits if 0xC8000000 shows the same 8 MB again.
+[[memory]]
+name = "internal RAM (L2)"
+start = 0x11800000
+end = 0x11840000
+
+[[memory]]
+name = "internal data RAM (L1D)"
+start = 0x11F00000
+end = 0x11F08000
+
+[[memory]]
+name = "SDRAM"
+start = 0xC0000000
+end = 0xC0800000
+
+[[memory]]
+name = "SDRAM, second mapping"
+start = 0xC8000000
+end = 0xC8800000
+
+# RAM in use that neither a loaded section nor the init table shows.
+[[ram]]
+start = 0x118134A8
+end = 0x118164A8
+what = "startup stack (the entry code sets SP to 0x118164A4; the size is the A1 firmware's)"
+
+# The sections the bootloader loads, by address. kind: "code" is disassembled, "data" is not.
+[[section]]
+address = 0x11800400
+name = ".text_fast"
+kind = "code"
+note = "time-critical code in the DSP's internal RAM: audio, input scanning, event posting"
+
+[[section]]
+address = 0x118164C0
+name = ".text_fast2"
+kind = "code"
+note = "more internal-RAM code, among it the knob encoder decoder"
+
+[[section]]
+address = 0x11819820
+name = ".const_fast"
+kind = "data"
+
+[[section]]
+address = 0x11819D20
+name = ".text_fast3"
+kind = "code"
+note = "floating point helpers"
+
+[[section]]
+address = 0xC011ADC0
+name = ".text"
+kind = "code"
+note = "the application and SYS/BIOS"
+
+[[section]]
+address = 0xC016F780
+name = ".const"
+kind = "data"
+note = "strings, fonts, bitmaps, rhythm patterns, tables"
+
+[[section]]
+address = 0xC0183B74
+name = ".switch"
+kind = "data"
+note = "jump tables"
+
+[[section]]
+address = 0xC0184580
+name = ".const_fp"
+kind = "data"
+
+[[section]]
+address = 0xC0184800
+name = ".vecs"
+kind = "code"
+note = "interrupt vectors"
+
+[[section]]
+address = 0xC0185100
+name = ".const_float"
+kind = "data"
+note = "nine float constants"
+
+[[section]]
+address = 0xC0185260
+name = ".cinit"
+kind = "data"
+note = "initial values of the variables, run-length packed, and the init table"
+
+# Names for addresses in the main program. Functions that mods may call are declared in ../sdk/zoom.h.
+# "seen" in a comment means the name describes what the code visibly does; none of these names are Zoom's,
+# except the tasks, which carry their SYS/BIOS instance names.
+[symbols]
+_c_int00 = 0xC0169A20                # entry point
+__TI_auto_init = 0xC0163700          # runs the .cinit table
+__c6xabi_push_rts = 0xC016E020       # saves A10-A15, B10-B13, B3; many functions begin by calling it
+__c6xabi_pop_rts = 0xC016E000        # restores them and returns
+memset = 0xC0167B00
+memcpy = 0xC0169FC0                  # seen: the init table's plain-copy handler ends in it
+__TI_STATIC_BASE = 0xC0184E00        # the data page: what the entry code loads into B14 (DP)
+
+# SYS/BIOS (seen: argument patterns match the documented APIs)
+Task_sleep = 0xC0158980
+Clock_getTicks = 0xC016B540
+Mailbox_pend = 0xC0166680
+Mailbox_post = 0xC0166780
+Semaphore_pend = 0xC0150B20
+Semaphore_post = 0xC01628E0
+
+# Task entry points, from the static Task objects at 0xC0181B28 (0x48 bytes each).
+# The A1 has one task more, AntiFeedbackScan.
+task_MainApp = 0xC0134E10
+task_UpdateUI = 0xC013C754
+task_QFuncService = 0xC0161CE4
+task_TunerService = 0xC01674E0
+task_MIDI = 0xC0129118
+task_SwitchNrmlSpdRead = 0x118076C0  # every 16 ms: keys, knobs, plug detection
+task_RepeatEventHandler = 0x11809D40 # every 50 ms: key repeat, events 29..38
+task_PopUpTimeCounter = 0x11809580
+task_RhythmService = 0xC016AAC0
+task_LooperUI = 0xC013B38C
+task_AD = 0x11809004
+task_PreLoad = 0xC016C0C0
+task_DataStore = 0xC016D340
+task_BatteryManagement = 0x11809BD4
+
+# Input events
+post_event = 0x1180B000              # void post_event(int code): Mailbox_post(g_Mail_Event, &code, forever)
+wait_event = 0xC01534C4              # int wait_event(int timeout): next code, 42 when the time is up
+get_ui_event = 0xC015350C            # void get_ui_event(struct ui_event *ev, int timeout): what every screen calls
+read_switches = 0xC0156F00           # void read_switches(unsigned *bits): the ten panel keys as a bit mask
+
+# Knobs
+knob_decode = 0x11818540             # interrupt side: quadrature decoding of the four encoders
+knob_add = 0x1180AFE0                # void knob_add(int knob, int steps): knob_delta[knob] += steps
+knob_take = 0xC0169554               # int knob_take(int knob, int clear): steps since last cleared
+knob_post = 0xC0169520               # void knob_post(int knob): post_event(25 + knob)
+knob_clear_all = 0xC0169538          # zeroes knob_delta
+knob_delta = 0x11813430              # int knob_delta[4]
+
+# Flash, buses and pins (see the README's hardware section)
+flash_read = 0xC01454F4              # int flash_read(unsigned offset, void *buf, unsigned size): offsets as in [flash]
+spi_transfer = 0x1180673C            # one SPI transfer; devices 0..3 are on SPI0, higher ones on SPI1
+gpio_write = 0x118093C0              # void gpio_write(int pin, int level): pin 0..127 is GP[pin / 16][pin % 16]
+gpio_read = 0x11809484               # int gpio_read(int pin): 0 or 1; -1 for a pin out of range
+read_key = 0x118094C4                # int read_key(int n): n = 0..6 reads pin 27, 24, 26, 37, 38, 86, 0
+read_footswitch = 0x1180954C         # int read_footswitch(int n): pin 3 for n = 0, else pin 5; 0 = pressed
+lcd_command = 0x11805420             # probably the display: one byte to SPI0 device 0 with pin 92 low
+lcd_data = 0x11805484                # probably the display: bytes to SPI0 device 0 with pin 92 high
+
+# Model
+check_preset = 0xC015D7E0            # reads the preset region's head and sets model_flags from the model's name
+read_model_strap = 0xC0160ACC        # gpio_read(61): 1 on the models with an expression pedal
+model_flags = 0x11813488             # int[2]: {1 on a bass model, 1 on an X model}
+
+
+# Other data
+task_objects = 0xC0181B28
+g_Mail_Event = 0xC0185088            # handle of the event mailbox (DP + 648)
+last_event = 0xC0184FA8              # code of the previous event (DP + 424)

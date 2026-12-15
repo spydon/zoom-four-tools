@@ -1,0 +1,14 @@
+description = "Reorder, reverse or rescale the four parameter knobs"
+
+sources = ["knobs.c"]
+
+# For the knobs as the firmware numbers them, 1 to 4 (expected to be left to right; not confirmed on a pedal).
+[defines]
+KNOB_ORDER = "4, 3, 2, 1"   # which knob the firmware should think was turned: here they are mirrored
+KNOB_SCALE = "1, 1, 1, 1"   # multiplier for the steps: -1 reverses a knob, 2 doubles its speed, 0 disables it
+
+# Every screen reads its input through get_ui_event(); the mod's version runs instead and calls the original.
+[[hook]]
+function = "get_ui_event"
+replacement = "remapped_get_ui_event"
+original = "stock_get_ui_event"
