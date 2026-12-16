@@ -366,37 +366,35 @@ class ModTests(Stock):
         self.assertIn(bytes([4, 3, 2, 1]), blob)
 
     def test_pitch_knob(self):
-        """Hooks on far-call stubs: the stub's constant changes, nothing else, and no trampoline."""
+        """Three function hooks and one on a far-call stub: only the entries and the stub's constant change."""
         result = self.build(zfw.Mod.load("pitch-knob"))
         symbols = self.base.symbols
-        stubs = {"output_lo_value_stub": "pitch_output_value", "output_mid_value_stub": "feedback_output_value",
-                 "output_hi_value_stub": "ring_output_value", "audio_context_stub": "pitch_audio_context"}
-        labels = {"output_lo_label": ["##.....#.", "#.#.#..#.", "#.#...###", "##..#..#.", "#...#..#.", "#...#..##"],
-                  "output_mid_label": ["###.#...#...", "#...#...#...", "##..##..#.#.", "#...#.#.##..", "#...#.#.#.#.",
-                                       "#...##..#.#."],
-                  "output_hi_label": ["##..#.#", "#.#.###", "#.#.###", "##..#.#", "#.#.#.#", "#.#.#.#"]}
-        entry = symbols["output_knob"]
-        expected = set(range(entry, entry + 4))
-        for name in stubs:
-            expected |= set(range(symbols[name], symbols[name] + 8))
-        for name, rows in labels.items():
-            expected |= set(range(symbols[name], symbols[name] + len(rows[0])))
+        functions = {"get_ui_event": "knobs_get_ui_event", "output_knob": "knobs_output_knob",
+                     "output_draw": "knobs_output_draw"}
+        stub = symbols["audio_context_stub"]
+        expected = set(range(stub, stub + 8))
+        for name in functions:
+            expected |= set(range(symbols[name], symbols[name] + 4))
         self.assert_only_these_changed(result, expected)
-        self.assertEqual({hook.name: hook.kind for hook in result.hooks}, {"output_knob": "a"} | dict.fromkeys(stubs, "s"))
-        for name, replacement in stubs.items():
-            words = struct.unpack("<4I", result.firmware.read(symbols[name], 16))
-            self.assertEqual(words[:2], zfw.mvk(31, True, result.mod_symbols[replacement]), name)
-            self.assertEqual(words[2:], (zfw.B_B31, zfw.NOP5))
+        self.assertEqual({hook.name: hook.kind for hook in result.hooks},
+                         dict.fromkeys(functions, "a") | {"audio_context_stub": "s"})
+        for name, replacement in functions.items():
+            target, register = zfw.decode_callp(symbols[name], result.firmware.u32(symbols[name]))
+            self.assertEqual((target, register), (result.mod_symbols[replacement], "a3"), name)
+        words = struct.unpack("<4I", result.firmware.read(stub, 16))
+        self.assertEqual(words[:2], zfw.mvk(31, True, result.mod_symbols["pitch_audio_context"]))
+        self.assertEqual(words[2:], (zfw.B_B31, zfw.NOP5))
         self.assertEqual(result.mod_symbols["stock_audio_context"], symbols["audio_context"])
-        # the names' pictures: a byte a column, bit 0 on top
-        for name, rows in labels.items():
-            picture = result.firmware.read(symbols[name], len(rows[0]))
-            self.assertEqual(["".join(".#"[column >> row & 1] for column in picture) for row in range(6)], rows, name)
-        # one trampoline (output_knob's), then the code
+        # a trampoline for each hooked function, then the code
         area = self.base.mod_area[0]
-        self.assertEqual(result.mod_symbols["stock_output_knob"], area)
+        trampolines = {result.mod_symbols["stock_get_ui_event"], result.mod_symbols["stock_output_knob"]}
+        self.assertTrue(trampolines < {area + n * zfw.TRAMPOLINE_SIZE for n in range(3)}, trampolines)
         self.assertEqual(min(address for name, address in result.mod_symbols.items()
-                             if name.startswith(("pitch_", "shift_", "ring_"))), area + zfw.TRAMPOLINE_SIZE)
+                             if name.startswith(("knobs_", "pitch_", "shift_", "ring_", "menu_", "screen_"))),
+                         area + 3 * zfw.TRAMPOLINE_SIZE)
+        # the knobs start as Pit, Fbk, RM, Vol: the mod's initial values are loaded with it
+        at = result.mod_symbols["knob_function"]
+        self.assertEqual(result.firmware.read(at, 4), bytes([3, 4, 5, 6]))
 
     def test_output_screen(self):
         """What pitch-knob relies on: the parameters are Lo, MID, Hi, MVOL, and the stubs lead to their getters."""
@@ -414,6 +412,54 @@ class ModTests(Stock):
             self.assertEqual(struct.unpack("<2I", fw.read(stub, 8)), zfw.mvk(31, True, params[number][8]), name)
         self.assertEqual(struct.unpack("<2I", fw.read(self.base.symbols["audio_context_stub"], 8)),
                          zfw.mvk(31, True, self.base.symbols["audio_context"]))
+
+    def test_output_screen_drawing(self):
+        """What pitch-knob draws the OUTPUT screen with is what the firmware draws it with, in this order."""
+        symbols = self.base.symbols
+        names = {symbols[name]: name for name in ("lcd_fill", "lcd_text_centered", "lcd_title", "lcd_picture",
+                                                  "knob_picture")}
+        start = symbols["output_draw"]
+        body = [insn for insn in self.listing() if start <= insn.address < start + 0x240]
+        self.assertEqual(body[0].address, start)
+        calls = [names[address] for insn, kind, address in zfw.scan(body)
+                 if kind == "branch" and insn.mnemonic == "callp" and address in names]
+        self.assertEqual(calls, ["lcd_fill"] + ["lcd_text_centered"] * 4 + ["lcd_title"] + ["lcd_picture"] * 4
+                         + ["knob_picture"] * 4)
+        text = "\n".join(insn.plain for insn in body)
+        for x in (29, 57, 86, 114):  # where the four names go, on line 25
+            self.assertRegex(text, rf"mvk \.S2 {x},b4")
+        self.assertEqual(text.count("mvk .S1 25,a6"), 4)
+        # the names' pictures
+        fw = self.firmware()
+        self.assertEqual(fw.read(symbols["output_lo_label"], 9), bytes.fromhex("3f2020200018242418"))
+        self.assertEqual(fw.read(symbols["output_mid_label"], 12), bytes.fromhex("3f020c023f003a001824243f"))
+        self.assertEqual(fw.read(symbols["output_hi_label"], 7), bytes.fromhex("3f0404043f003a"))
+
+    def test_screen_redraw(self):
+        """What the knob menu relies on to draw and to hand the screen back."""
+        insns, symbols = self.listing(), self.base.symbols
+        dp = symbols["__TI_STATIC_BASE"]
+        # ui_refresh is short: it posts to the UpdateUI task when bit 0 is set
+        start = symbols["ui_refresh"]
+        text = [insn.plain for insn in insns if start <= insn.address < start + 0x1c]
+        self.assertTrue(any("extu .S1 a4,31,31" in line for line in text), text)
+        # lcd_send is called between GateMutex_enter and GateMutex_leave on the SPI gate, by the UpdateUI code
+        gate = symbols["g_GateMutex_SPI"] - dp
+        enters = [address for address, what in zfw.references(insns, symbols["GateMutex_enter"]) if what == "call"]
+        sends = [address for address, what in zfw.references(insns, symbols["lcd_send"]) if what == "call"]
+        leaves = [address for address, what in zfw.references(insns, symbols["GateMutex_leave"]) if what == "call"]
+        framed = [send for send in sends if any(0 < send - enter <= 0x20 for enter in enters)
+                  and any(0 < leave - send <= 0x20 for leave in leaves)]
+        self.assertTrue(framed, list(map(hex, sends)))
+        loads = [insn.plain for insn in insns if any(0 < send - insn.address <= 0x24 for send in framed)]
+        self.assertTrue(any(f"*+b14({gate})" in line for line in loads), loads)
+        # the drawing semaphore is taken by output_knob's caller around the redraw
+        semaphore = symbols["g_Semaphore_LCDUpdate"] - dp
+        self.assertGreater(sum(f"*+b14({semaphore})" in insn.plain for insn in insns), 50)
+        # the main loop is the code right before the main task's entry, and calls get_ui_event
+        calls = [a for a, what in zfw.references(insns, symbols["get_ui_event"]) if what == "call"]
+        self.assertEqual(sum(symbols["main_loop"] <= call < symbols["task_MainApp"] for call in calls), 1)
+        self.assertLess(symbols["task_MainApp"] - symbols["main_loop"], 0x80)
 
     def test_each_kind_of_entry(self):
         result = self.build(self.mod("kinds", KINDS_TOML, k_c=KINDS_C))
@@ -775,6 +821,93 @@ class PitchKnobSoundTest(unittest.TestCase):
         self.assertAlmostEqual(max(out), 0.5, delta=0.001)
         self.assertAlmostEqual(min(out), -0.5, delta=0.001)
         self.assertEqual(sum(1 for a, b in zip(out, out[1:]) if a < 0 <= b), 2)
+
+
+class KnobMenuTest(unittest.TestCase):
+    """The picture of pitch-knob's menu, drawn by the mod's own code compiled for this computer."""
+
+    WIDTH, HEIGHT = 128, 32
+    MIDDLE = (21, 49, 78, 106)
+    SHORT = ("Lo", "Mid", "Hi", "Pit", "Fbk", "RM", "Vol")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="zfw-test-")
+        library = Path(cls.tmp.name) / "screen.so"
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(library),
+                        str(zfw.MODS_DIR / "pitch-knob" / "screen.c")], check=True)
+        cls.lib = ctypes.CDLL(str(library))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def rows(self, screen) -> list[str]:
+        """The display's bytes (a byte a column of 8 dots, bit 0 on top, four rows of 128) as lines of dots."""
+        return ["".join(".#"[screen[y // 8 * self.WIDTH + x] >> y % 8 & 1] for x in range(self.WIDTH))
+                for y in range(self.HEIGHT)]
+
+    def text(self, text: str, x: int = 0, y: int = 0) -> list[str]:
+        screen = (ctypes.c_ubyte * 512)()
+        self.lib.screen_text(screen, x, y, text.encode())
+        return self.rows(screen)
+
+    def menu(self, functions, selected: int) -> list[str]:
+        screen = (ctypes.c_ubyte * 512)(*([0xAA] * 512))  # whatever was there is gone
+        self.lib.menu_picture(screen, (ctypes.c_ubyte * 4)(*functions), selected)
+        return self.rows(screen)
+
+    def test_letters(self):
+        rows = self.text("Ag1")
+        self.assertEqual([row[:5] for row in rows[:7]], [".###.", "#...#", "#...#", "#...#", "#####", "#...#", "#...#"])
+        self.assertTrue(all(set(row) == {"."} for row in rows[7:]))
+        self.assertEqual(self.lib.screen_text_width(b"Ag1"), 17)
+        # every letter has dots, and no two look alike
+        letters = {chr(code): tuple(row[:5] for row in self.text(chr(code))[:7]) for code in range(33, 127)}
+        self.assertTrue(all("#" in "".join(picture) for picture in letters.values()))
+        self.assertEqual(len(set(letters.values())), len(letters))
+
+    def test_text_anywhere(self):
+        at_top = self.text("Mid", 3, 0)
+        for y in (1, 5, 8, 13, 25):
+            self.assertEqual(self.text("Mid", 3, y), ["." * self.WIDTH] * y + at_top[:self.HEIGHT - y], y)
+        # what does not fit is cut off, not wrapped
+        self.assertEqual(self.text("Mid", 3, 28)[28:], at_top[:4])
+        self.assertEqual([row[-3:] for row in self.text("M", 125, 0)], [row[:3] for row in self.text("M")])
+        self.assertEqual(self.text("M", 130, 40), ["." * self.WIDTH] * self.HEIGHT)
+
+    def test_menu(self):
+        for selected in (-1, 0, 1, 2, 3):
+            for functions in ([3, 4, 5, 6], [0, 1, 2, 6], [6, 6, 6, 6], [1, 1, 5, 0]):
+                rows = self.menu(functions, selected)
+                # the title bar, and room around everything else
+                self.assertTrue(all(row[0] == row[-1] == "#" for row in rows[:9]))
+                self.assertEqual(rows[9], "." * self.WIDTH)
+                self.assertTrue(all(row[0] == row[-1] == "." for row in rows[9:]), (functions, selected))
+                self.assertEqual(rows[30:], ["." * self.WIDTH] * 2)
+                for knob, function in enumerate(functions):
+                    name = self.SHORT[function]
+                    x = self.MIDDLE[knob] - (6 * len(name) - 1) // 2
+                    want = [row[x:x + 6 * len(name)] for row in self.text(name, x, 12)[12:19]]
+                    got = [row[x:x + 6 * len(name)] for row in rows[12:19]]
+                    if knob == selected:  # shown inverted, in a box
+                        got = ["".join(".#"[dot == "."] for dot in row) for row in got]
+                        self.assertEqual({row[self.MIDDLE[knob] - 12:self.MIDDLE[knob] + 13] for row in rows[10:12]},
+                                         {"#" * 25})
+                    self.assertEqual(got, want, (functions, selected, knob))
+
+    def test_menu_names_what_the_turned_knob_sets(self):
+        bottoms = set()
+        for function in range(7):
+            rows = self.menu([function, 3, 3, 3], 0)
+            bottom = tuple(rows[22:31])
+            self.assertIn("#", "".join(bottom))
+            self.assertEqual(tuple(self.menu([3, 3, function, 3], 2)[22:31]), bottom)  # whichever knob it is
+            bottoms.add(bottom)
+        self.assertEqual(len(bottoms), 7)
+        # the title names the knob
+        titles = {tuple(self.menu([3, 4, 5, 6], selected)[:9]) for selected in (-1, 0, 1, 2, 3)}
+        self.assertEqual(len(titles), 5)
 
 
 class FamilyTest(unittest.TestCase):

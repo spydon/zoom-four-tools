@@ -5,7 +5,7 @@ rebuilt byte for byte, and changed by mods (byte patches, function hooks, new C 
 once and builds for every model. Nothing of Zoom's is here: the firmware comes from a backup of your pedal
 or from Zoom's updater; this folder holds addresses, hashes, tools and mod sources.
 
-## Status (2026-12-15)
+## Status (2026-12-16)
 
 - The base firmware builds identical to stock (same SHA-256) for all five models.
 - **On an A1 FOUR, `noop` was flashed and the pedal ran as before.** So the bootloader loads a main program
@@ -15,11 +15,13 @@ or from Zoom's updater; this folder holds addresses, hashes, tools and mod sourc
   right where the mod uses it (`check_preset`, `flash_read`, `read_model_strap`, `model_flags`, mod area),
   and 2.00 runs on A1 hardware. In the pedal's own data it only appended selected-patch records; no patch
   was rewritten. The pedal is back on stock 1.01, because 2.00 has no anti-feedback.
-- **`pitch-knob` works on that A1**: on the OUTPUT screen the first three knobs set a pitch shifter, its
-  feedback and a ring modulator, under their own names. So the audio path is as [Audio](#audio) says,
-  code can run in the audio interrupt (with 51 KB of the mod area in use), and hooks on far-call stubs and
-  patches of the screen's pictures work. (A first version took event 25 where `ui_mode()` and
-  `ui_screen()` are 0: that is the effect edit screen, and the first knob went dead exactly there.)
+- **`pitch-knob` works on that A1**: a pitch shifter, its feedback and a ring modulator for every patch,
+  and a menu (hold SETTING) that gives each knob of the OUTPUT screen one of seven things to set. So the
+  audio path is as [Audio](#audio) says, code can run in the audio interrupt (with 57 KB of the mod area
+  in use), hooks on far-call stubs work, key 0 is SETTING, and a mod can draw: its own pictures and with
+  the firmware's routines ([Display](#display)). (A first version took event 25 where `ui_mode()` and
+  `ui_screen()` are 0: that is the effect edit screen, and the first knob went dead there. A later one
+  patched the screen's pictures of the names, which worked too.)
 - `knob-remap` and the kinds of hook that move instructions have not run on a pedal. **Nothing has touched
   a G1 or B1.**
 - Everything below was read from the images, no board was opened. "Inferred" marks what was not seen
@@ -86,8 +88,10 @@ cd ../zoom-four-updater
 - `tools/zfw.py check IMAGE` shows what an image changes and which model it is for.
 - Order of tests on a pedal: `noop` (done on the A1), then `knob-remap` as shipped: the four knobs act
   mirrored, which shows that hooks work and that the knob path below is right.
-- `pitch-knob`: turn a knob on the main screen; the OUTPUT screen shows `Pit`, `Fbk`, `RM` and MVOL, and
-  the first three knobs set them (what they do: `mods/pitch-knob/mod.toml`).
+- `pitch-knob`: turn a knob on a playing screen; the OUTPUT screen shows `Pit`, `Fbk`, `RM` and `Vol`, and
+  the knobs set them (what they do: `mods/pitch-knob/mod.toml`). Hold SETTING for 0.6 s: the knob menu
+  shows what each knob sets, turning a knob changes it, SETTING or any key closes it. A short press of
+  SETTING must still open the SETTING menu.
 
 ## Mods
 
@@ -271,7 +275,7 @@ stack, `+0x28` function, `+0x44` name) in the table `task_objects`; entry points
 | `MainApp`                                                                                                                               | 16 KB | priority 3. The UI loop: `get_ui_event`, then the screen handlers |
 | `MIDI`                                                                                                                                  | 16 KB | priority 14. USB MIDI                                             |
 | `SwitchNrmlSpdRead`                                                                                                                     | 2 KB  | every 16 ms: keys, footswitches, knobs, plug detection            |
-| `RepeatEventHandler`                                                                                                                    | 2 KB  | every 50 ms: posts `29 + n` while key *n* is held                 |
+| `RepeatEventHandler`                                                                                                                    | 2 KB  | every 50 ms: counts ten timers down, posts `29 + n` for timer *n* |
 | `PreLoad`                                                                                                                               | 16 KB | by name                                                           |
 | `UpdateUI`, `DataStore`                                                                                                                 | 8 KB  | by name                                                           |
 | `QFuncService`, `TunerService`, `PopUpTimeCounter`, `RhythmService`, `LooperUI`, `AD`, `BatteryManagement`; A1 only: `AntiFeedbackScan` | 2 KB  | by name                                                           |
@@ -302,50 +306,78 @@ software interrupts `g_Swi_AudioProcess`, `g_Swi_EDMA`, `g_Swi_UsbInterrupt`; `H
 - Both calls go through far-call stubs. A hook on `audio_context_stub` runs before each slot with the
   slot's entry as argument: `pitch-knob` works on `audio_buffer` when that is `effect_slots` itself (a
   pitch shifter from a delay line with two cross-faded taps, its output fed back 186 ms later, then a
-  ring modulator: `shift.c`, `ring.c`, tested on the computer). It takes 51 KB of the mod area.
+  ring modulator: `shift.c`, `ring.c`, tested on the computer). Its delay lines take 48 KB of the mod area.
   Other code calls `audio_context` directly or through another stub and is not affected.
 - Not known: the context table's fields, the slot entry's fields, how much time a block has left.
 
 ### Input: keys, knobs, events
 
-- The 16 ms task reads the keys (`read_switches`) and posts, for each changed bit *n*, event `5 + 2n` or
-  `6 + 2n`; a second routine of it times presses and posts events 0..4.
+- The 16 ms task reads the keys (`read_switches`) and posts, for each changed bit *n*, event `5 + 2n` (key
+  down) or `6 + 2n` (up); a second routine of it times presses and posts events 0..4.
 - Knobs are rotary encoders. `knob_decode` (interrupt side) follows the pins and calls `knob_add(n, ±1)`,
   which adds to `knob_delta[n]`. The 16 ms task calls `knob_take(n, 0)` and, if not zero, `knob_post(n)`:
   event `25 + n`.
+- Ten timers (32 bytes each from `0x11812DA8`: one-shot or repeating, times in ms) are started and stopped
+  by the screens and counted down by the 50 ms task, which posts `29 + n` when timer *n* runs out.
 - Events are numbers in the mailbox `g_Mail_Event` (`post_event`). **Every screen gets its input from
   `get_ui_event(ev, timeout)`**, called from nine places (the main loop and the screens that take over
   input). It fills `{code, previous code, value, extra}`; for a knob, `value = knob_take(n, 1)` (read and
   clear), and a zero value becomes event 42.
 
-| Code               | Meaning                                                                          | `value`       |
-| ------------------ | -------------------------------------------------------------------------------- | ------------- |
-| 0..4               | timed presses, most likely the footswitches (inferred)                           | by code       |
-| 5..10, 21..24      | panel keys 0..2, 8..9: odd = bit cleared, even = bit set                         | 1 odd, 0 even |
-| 11, 13, 15, 17, 19 | panel keys 3..7 (their even codes are dropped); should be the five numbered keys | 0..4          |
-| 25..28             | knob 0..3 turned                                                                 | steps, signed |
-| 29..38             | key 0..9 held                                                                    | 0 or 1        |
-| 39, 40, 41, 43, 44 | not mapped (43: plug detection, 44: from MIDI)                                   |               |
-| 42                 | nothing: timeout or dropped                                                      | 0             |
+| Code               | Meaning                                                                                      | `value`       |
+| ------------------ | -------------------------------------------------------------------------------------------- | ------------- |
+| 0..4               | timed presses, most likely the footswitches (inferred)                                       | by code       |
+| 5, 6               | key 0, **SETTING**: down, up (confirmed on the A1)                                           | 1 down, 0 up  |
+| 7..10, 21..24      | keys 1, 2, 8, 9: odd = down. 1 switches between the playing screens; 8, 9 open screens 6, 5  | 1 down, 0 up  |
+| 11..20             | keys 3..7, the five numbered keys: odd = down                                                | 0..4          |
+| 25..28             | knob 0..3 turned                                                                             | steps, signed |
+| 29..38             | timer 0..9 ran out. 2, 3: footswitch held (1 s, then faster); 5: 1 s after SETTING went down | 0 or 1        |
+| 39, 40, 41, 43, 44 | not mapped (43: plug detection, 44: from MIDI)                                               |               |
+| 42                 | nothing: timeout or dropped                                                                  | 0             |
 
 Where to change what a knob does: hook `get_ui_event` (sees every event before any screen: renumber,
 rescale, swallow, invent; what `knob-remap` does), `knob_take` (the step count for everyone) or `knob_post`
-(the event). What a screen does with "knob 2 turned by 3" is in the handlers the main loop calls next:
-if `ui_mode()` is 0, the handler of screen `ui_screen()` (0..7, 0 at power-on; a table of eight), else one
-handler for the other modes (`0xC0134ED0`, `0xC0135128`; `0xC0134ACC`, `0xC0134D04` in 2.00). Not mapped
-further, and where the two builds differ most. Seen on the A1: mode and screen are 0 while an effect is
-edited, and the mode is not 0 on the main screen.
+(the event). What a screen does with an event is in the handlers the main loop (`main_loop`) calls next:
+if `ui_mode()` is 0, the handler of screen `ui_screen()` (a table of eight), then code for all screens;
+else one handler that knows only knobs and events 9, 36 and 43 (what that mode is, is not known).
 
-**The OUTPUT screen** (Lo, MID, Hi, MVOL) opens when a knob is turned on the main screen. A turn while it
+| Screen | What                                                                                                  |
+| ------ | ----------------------------------------------------------------------------------------------------- |
+| 0      | effect editing (seen on the A1), and the screen at power-on                                           |
+| 1, 2   | the playing screens: a knob opens OUTPUT, key 1 changes to the other one (inferred: MEMORY and STOMP) |
+| 4, 7   | a menu object draws and handles keys: the SETTING menu on 4, opened where key 0 comes up on 0, 1 or 2 |
+| 5, 6   | opened by keys 9 and 8 (inferred: LOOPER and RHYTHM)                                                  |
+| 3      | not mapped                                                                                            |
+
+**The OUTPUT screen** (Lo, MID, Hi, MVOL) opens when a knob is turned on a playing screen. A turn while it
 shows goes to `output_knob(ev)`: knob *n* changes parameter *n* through a getter and a setter in internal
-RAM, limited to 0..100 (MVOL 120); then the screen is drawn again. The drawing code gets each value through
-its own far-call stub (`output_lo_value_stub` is Lo's; nothing else uses them) and prints Lo, MID and Hi
-less 50. `output_params` describes the four (44 bytes each: number, name at +12, maximum at +24, getter
-at +32, setter at +36) and is handed to a routine with the title `OUTPUT`. `pitch-knob` takes the first
-three knobs in `output_knob` and answers for the values of Lo, MID and Hi with its own settings + 50.
-The names on the screen are pictures, not text (renaming a parameter in `output_params` changed
-nothing): one byte a column, bit 0 on top, 6 rows; `output_lo_label`, `output_mid_label` and
-`output_hi_label` are 9, 12 and 7 columns, which the mod replaces by `Pit`, `Fbk` and `RM`.
+RAM, limited to 0..100 (MVOL 120); then `output_draw(layer)` draws it again: the four values as text (Lo,
+MID and Hi less 50), the title, the four names and the four knobs. `output_params` describes the four
+(44 bytes each: number, name at +12, maximum at +24, getter at +32, setter at +36). The names on the screen
+are pictures of 6 rows, not text (renaming a parameter in `output_params` changed nothing):
+`output_lo_label`, `output_mid_label` and `output_hi_label` are 9, 12 and 7 columns. `pitch-knob` replaces
+both routines: each knob sets what the knob menu gave it, one of the firmware's four or one of its own
+three, and the screen shows those, drawn with the firmware's routines.
+
+### Display
+
+128 × 32 dots. `pitch-knob` draws its knob menu and the OUTPUT screen this way, on the A1.
+
+- The firmware draws into a buffer at `0x11800000`: 512 bytes, a byte for every column of 8 dots with bit 0
+  on top, four rows of 128. Drawing routines take a layer (0, the screen) and note the rows they changed in
+  a byte; `lcd_send(0)` sends those rows (through `lcd_command`, `lcd_data`).
+- Routines the OUTPUT screen uses, named in the bases: `lcd_fill`, `lcd_picture` (any picture in the
+  buffer's format, at any place; the firmware draws its whole-screen pictures with it too),
+  `lcd_text_centered` (capitals, digits and a few signs, on a row of 8 dots), `lcd_title` (the bar on top),
+  `knob_picture` (21 pictures of a knob, 14 × 14).
+- The `UpdateUI` task draws: it waits for bits in `g_Event_UpdateUI`, takes `g_Semaphore_LCDUpdate`, draws
+  the screen (one routine per screen) and the pop-ups such as OUTPUT, and sends it inside `g_GateMutex_SPI`.
+  The main task takes the same semaphore where it draws. `ui_refresh(1)` asks for the whole screen again.
+- On battery power `lcd_send` shows a picture of its own 3 s after the last `ui_activity(0)`, which the
+  main loop's handler calls for every event (inferred: display saving; not tried).
+- A mod that wants the display to itself (the knob menu): take the semaphore, make a 512-byte picture
+  (`pitch-knob/screen.c` has a 5 × 7 font; tested on the computer), `lcd_picture`, `lcd_send`, and at the
+  end give the semaphore back and call `ui_refresh(1)`.
 
 ### Model check
 
@@ -401,21 +433,21 @@ expects exactly the other base. Add a test class for a new base at the end of `t
 ## Not known yet
 
 The chip's part number, codec and display controller; what the unidentified pins and I2C0 connect to;
-which physical key and knob is which number, and which knob direction is positive; which screen and
-mode number is which, and the screen handlers behind `get_ui_event`; how to draw on the display from a mod; how the expression pedal's value gets from the A/D converter to a parameter; how
-the service screens open; the file system's directory format; whether the patch readers check which
+which physical knob is which number, and which knob direction is positive; keys 1, 2, 8 and 9 for
+certain, what events 0..4 and 39..41 are, screen 3 and the mode other than 0; how the expression pedal's
+value gets from the A/D converter to a parameter; how the service screens open; the file system's directory format; whether the patch readers check which
 model a patch is for (the patch header's fifth word: 16 G1, 32 G1X, 64 B1, 128 B1X, 256 A1; 2.00 writes
 it from `model_flags`).
 
 ## Files
 
-| Path                                            | What                                                                                              |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `base/*.toml`                                   | one per stock main program: layout, hashes, sections, RAM, mod area, symbols                      |
-| `tools/zfw.py`                                  | the tool (Python 3.11+, standard library; reads updater zips through `../zoom-four-updater`)      |
-| `tools/build-toolchain.sh`                      | builds the cross toolchain into `toolchain/`                                                      |
-| `sdk/zoom.h`                                    | what mod code can call                                                                            |
-| `mods/noop`, `mods/knob-remap`, `mods/a1-model` | example mods; `a1-model` lets the 2.00 program start on an A1 or A1X                              |
-| `mods/pitch-knob`                               | the OUTPUT screen's first three knobs: pitch shift, its feedback, ring modulator, for every patch |
-| `test_zfw.py`                                   | tests, run for each base; skipped where a stock image or the toolchain is missing                 |
-| `build/`, `toolchain/`                          | generated, not in git                                                                             |
+| Path                                            | What                                                                                          |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `base/*.toml`                                   | one per stock main program: layout, hashes, sections, RAM, mod area, symbols                  |
+| `tools/zfw.py`                                  | the tool (Python 3.11+, standard library; reads updater zips through `../zoom-four-updater`)  |
+| `tools/build-toolchain.sh`                      | builds the cross toolchain into `toolchain/`                                                  |
+| `sdk/zoom.h`                                    | what mod code can call                                                                        |
+| `mods/noop`, `mods/knob-remap`, `mods/a1-model` | example mods; `a1-model` lets the 2.00 program start on an A1 or A1X                          |
+| `mods/pitch-knob`                               | pitch shift, its feedback and a ring modulator for every patch; a menu gives the OUTPUT knobs |
+| `test_zfw.py`                                   | tests, run for each base; skipped where a stock image or the toolchain is missing             |
+| `build/`, `toolchain/`                          | generated, not in git                                                                         |

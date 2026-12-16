@@ -1,52 +1,38 @@
-description = "The OUTPUT screen's knobs become a pitch shifter, its feedback and a ring modulator"
+description = "A pitch shifter, its feedback and a ring modulator; a menu chooses what the OUTPUT screen's knobs set"
 
-# Always there, whatever the patch holds: they work on the input before the first effect. On the OUTPUT
-# screen (turn a knob on the main screen) the first three knobs set them, in place of Lo, MID and Hi, whose
-# settings stay what they are; MVOL is untouched.
+# The three are always there, whatever the patch holds: they work on the input before the first effect.
 #   Pit  semitones, -24..24.
 #   Fbk  -50..50: how much of the shifter's output comes back into it 186 ms later, so that every repeat
 #        is shifted once more. Negative: upside down. At 50 a repeat has 98 % of the one before.
 #   RM   ring modulator: 1..50 a sine from 1 Hz to 2 kHz, -1..-50 a square wave.
 # With all three at 0 the signal passes unchanged and without delay.
-sources = ["pitch.c", "shift.c", "ring.c"]
+#
+# The OUTPUT screen (turn a knob on a playing screen) has four knobs. At power-on they set Pit, Fbk, RM and
+# the master volume. Hold SETTING for the knob menu: it shows what each knob sets, and turning a knob gives
+# it the next of Lo, Mid, Hi (the output equaliser), Pit, Fbk, RM and Vol. SETTING or any other key closes
+# it. A setting that no knob has keeps its value. The choice is not saved: it is as above after power-on.
+sources = ["pitch.c", "shift.c", "ring.c", "output.c", "menu.c", "screen.c"]
 
 [defines]
 PITCH_RANGE = "24"    # semitones up and down, at most 24
+HOLD_MS = "600"       # how long SETTING has to be down for the knob menu
+
+# Every event passes here: a held SETTING key opens the knob menu.
+[[hook]]
+function = "get_ui_event"
+replacement = "knobs_get_ui_event"
+original = "stock_get_ui_event"
 
 # A knob was turned on the OUTPUT screen.
 [[hook]]
 function = "output_knob"
-replacement = "pitch_output_knob"
+replacement = "knobs_output_knob"
 original = "stock_output_knob"
 
-# The OUTPUT screen's drawing code asks for the values of Lo, MID and Hi, through these stubs.
+# The OUTPUT screen is drawn.
 [[hook]]
-function = "output_lo_value_stub"
-replacement = "pitch_output_value"
-
-[[hook]]
-function = "output_mid_value_stub"
-replacement = "feedback_output_value"
-
-[[hook]]
-function = "output_hi_value_stub"
-replacement = "ring_output_value"
-
-# The screen's names are pictures, 6 dots high (a byte a column, bit 0 on top).
-[[patch]]
-address = "output_lo_label"    # "Lo" becomes "Pit"
-expect = "3f2020200018242418"
-bytes = "3f0906003a00043f24"
-
-[[patch]]
-address = "output_mid_label"   # "Mid" becomes "Fbk"
-expect = "3f020c023f003a001824243f"
-bytes = "3f0501003f2418003f083400"
-
-[[patch]]
-address = "output_hi_label"    # "Hi" becomes "RM"
-expect = "3f0404043f003a"
-bytes = "3f0936003f063f"
+function = "output_draw"
+replacement = "knobs_output_draw"
 
 # The audio interrupt asks for audio_context() before each effect slot, through this stub.
 [[hook]]

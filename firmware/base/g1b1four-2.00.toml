@@ -162,7 +162,7 @@ task_QFuncService = 0xC0161CE4
 task_TunerService = 0xC01674E0
 task_MIDI = 0xC0129118
 task_SwitchNrmlSpdRead = 0x118076C0  # every 16 ms: keys, knobs, plug detection
-task_RepeatEventHandler = 0x11809D40 # every 50 ms: key repeat, events 29..38
+task_RepeatEventHandler = 0x11809D40 # every 50 ms: ten timers, events 29..38
 task_PopUpTimeCounter = 0x11809580
 task_RhythmService = 0xC016AAC0
 task_LooperUI = 0xC013B38C
@@ -204,11 +204,28 @@ effect_slots = 0x11F03AD0            # one 20-byte entry per slot
 audio_buffer = 0x11F037B0            # float[32]: the block, 16 left then 16 right; mono in both before slot 0
 
 # Screens
-ui_mode = 0xC0127FE0                 # int ui_mode(void): 0 while editing, not 0 on the main screen
-ui_screen = 0xC0156E80               # int ui_screen(void): 0..7, the screen that gets the events in mode 0
+main_loop = 0xC0134DB8               # the main task's loop: get_ui_event, then the handler of the mode and screen
+ui_mode = 0xC0127FE0                 # int ui_mode(void): 0 on the screens below
+ui_screen = 0xC0156E80               # int ui_screen(void): 0..7, the screen that gets the events in mode 0:
+                                     #   0 effect editing, 1 and 2 the playing screens, 4 the SETTING menu
+ui_refresh = 0x1180AF34              # void ui_refresh(int whole): with bit 0, UpdateUI draws the whole screen again
+ui_activity = 0xC012F840             # void ui_activity(int after): the main loop's handler calls it before (0) and
+                                     #   after (1) an event; 0 restarts the time after which the display goes idle
+
+# The display: 128 x 32 dots; layer 0 is the screen
+lcd_fill = 0xC011D938                # (layer, x, y, width, height, 2): what the OUTPUT screen clears itself with
+lcd_picture = 0xC011C508             # (layer, x, y, width, height, bits): a byte a column, bit 0 on top; rows of
+                                     #   8 dots follow each other
+lcd_text_centered = 0xC011E4B4       # (layer, text, row, x, 1): capitals and digits, on a row of 8 dots, around x
+lcd_title = 0xC013A34C               # (0, text): the bar on top of a screen
+lcd_send = 0xC016DF00                # (0): what was drawn goes to the display; inside g_GateMutex_SPI
+knob_picture = 0xC01373AC            # (layer, x, y, value, min, max, centre, centre's frame, 0): one of 21 knobs
+GateMutex_enter = 0xC0161200
+GateMutex_leave = 0xC016D880
 
 # The OUTPUT screen (Lo, MID, Hi, MVOL), which a knob opens from the main screen
 output_knob = 0xC012F900             # void output_knob(struct ui_event *): knob n changes parameter n
+output_draw = 0xC01374C8             # void output_draw(int layer): draws the screen; the UpdateUI task calls it
 output_lo_value_stub = 0xC016F380    # far-call stubs to the getters of Lo, MID and Hi: only the drawing code
 output_mid_value_stub = 0xC016F370   #   uses them
 output_hi_value_stub = 0xC016F360
@@ -227,4 +244,6 @@ model_flags = 0x11813488             # int[2]: {1 on a bass model, 1 on an X mod
 # Other data
 task_objects = 0xC0181B28
 g_Mail_Event = 0xC0185088            # handle of the event mailbox (DP + 648)
+g_Semaphore_LCDUpdate = 0xC0185068   # handle (DP + 616): held by whoever draws
+g_GateMutex_SPI = 0xC0185054         # handle (DP + 596)
 last_event = 0xC0184FA8              # code of the previous event (DP + 424)
