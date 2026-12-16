@@ -103,10 +103,13 @@ static void centered(unsigned char *screen, int x, int y, const char *text)
     screen_text(screen, x - screen_text_width(text) / 2, y, text);
 }
 
-static const char *const short_name[KNOB_FUNCTIONS] = { "Lo", "Mid", "Hi", "Pit", "Fbk", "RM", "Vol" };
+static const char *const short_name[KNOB_FUNCTIONS] = {
+    "Lo", "Mid", "Hi", "Pit", "Fbk", "RM", "Vol", "Sub", "Drv", "Fld", "Cho", "Bit", "Dec", "Cut", "Res", "Env", "LFO",
+};
 static const char *const full_name[KNOB_FUNCTIONS] = {
     "Output EQ: low", "Output EQ: mid", "Output EQ: high", "Pitch shift", "Pitch feedback", "Ring modulator",
-    "Master volume",
+    "Master volume", "Sub oscillator", "Drive", "Wave folder", "Chorus", "Bit crusher", "Sample rate reducer",
+    "Filter cutoff", "Filter resonance", "Filter envelope", "Filter LFO",
 };
 
 void menu_picture(unsigned char *screen, const unsigned char function[KNOBS], int selected)

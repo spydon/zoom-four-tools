@@ -390,7 +390,8 @@ class ModTests(Stock):
         trampolines = {result.mod_symbols["stock_get_ui_event"], result.mod_symbols["stock_output_knob"]}
         self.assertTrue(trampolines < {area + n * zfw.TRAMPOLINE_SIZE for n in range(3)}, trampolines)
         self.assertEqual(min(address for name, address in result.mod_symbols.items()
-                             if name.startswith(("knobs_", "pitch_", "shift_", "ring_", "menu_", "screen_"))),
+                             if name.startswith(("knobs_", "pitch_", "shift_", "ring_", "menu_", "screen_", "sub_",
+                                                 "drive_", "fold_", "chorus_", "crush_", "filter_"))),
                          area + 3 * zfw.TRAMPOLINE_SIZE)
         # the knobs start as Pit, Fbk, RM, Vol: the mod's initial values are loaded with it
         at = result.mod_symbols["knob_function"]
@@ -661,8 +662,8 @@ class PitchKnobSoundTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix="zfw-test-")
         mod = zfw.MODS_DIR / "pitch-knob"
         library = Path(cls.tmp.name) / "sound.so"
-        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(library), str(mod / "shift.c"), str(mod / "ring.c")],
-                       check=True)
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(library), str(mod / "shift.c"), str(mod / "ring.c"),
+                        str(mod / "synth.c")], check=True)
         cls.lib = ctypes.CDLL(str(library))
         cls.shift_size = 4096 * 4 + cls.ECHO * 4 + 12
 
@@ -822,13 +823,189 @@ class PitchKnobSoundTest(unittest.TestCase):
         self.assertAlmostEqual(min(out), -0.5, delta=0.001)
         self.assertEqual(sum(1 for a, b in zip(out, out[1:]) if a < 0 <= b), 2)
 
+    # ---- the synthesizer's parts (synth.c); LOUD is the level they take for a loud note
+
+    LOUD = 0.25
+
+    def run_synth(self, signal: list[float], name: str, *settings: int) -> list[float]:
+        state = ctypes.create_string_buffer(64)
+        work = getattr(self.lib, name + "_block")
+        if name in ("drive", "fold"):
+            return self.blocks(signal, lambda block: work(block, self.FRAMES, *settings))
+        if name == "sub":
+            return self.blocks(signal, lambda block: work(state, (ctypes.c_float * self.FRAMES)(*block), block,
+                                                          self.FRAMES, *settings))
+        if name == "chorus":
+            shifter = ctypes.create_string_buffer(self.shift_size)
+
+            def both(block):
+                self.lib.shift_block(shifter, block, self.FRAMES, 0, 0)
+                work(state, shifter, block, self.FRAMES, *settings)
+            return self.blocks(signal, both)
+        return self.blocks(signal, lambda block: work(state, block, self.FRAMES, *settings))
+
+    def decibels(self, out: list[float], hertz: float, level: float) -> float:
+        return 20 * math.log10(max(self.tone(out, hertz), 1e-9) / level)
+
+    def test_synth_off_changes_nothing(self):
+        signal = self.sine(440.0, 0.2, 0.9)
+        same = [ctypes.c_float(v).value for v in signal[:len(signal) // 16 * 16]]
+        for name, settings in (("sub", (0,)), ("drive", (0,)), ("fold", (0,)), ("chorus", (0,)), ("crush", (0, 0)),
+                               ("filter", (100, 0, 0, 0)), ("filter", (100, 100, 0, 0))):
+            with self.subTest(name):
+                self.assertEqual(self.run_synth(signal, name, *settings), same)
+
+    def test_sub_oscillator(self):
+        """A note with strong overtones gets a square wave an octave below it, and silence gets nothing."""
+        for hertz in (82.4, 196.0, 440.0):
+            with self.subTest(hertz):
+                note = [0.1 * (math.sin(turn := 2 * math.pi * hertz * n / self.RATE) + 1.5 * math.sin(2 * turn + 1)
+                               + 0.5 * math.sin(3 * turn + 2)) for n in range(self.RATE)]
+                out = self.run_synth(note, "sub", 100)
+                peak = max(abs(v) for v in note)
+                # a square of half the note's peak, its edges rounded: 4 / pi of that at the octave below
+                self.assertAlmostEqual(self.tone(out, hertz / 2), 0.5 * peak * 4 / math.pi, delta=0.25 * peak)
+                self.assertAlmostEqual(self.tone(out, hertz), 0.1, delta=0.01)       # the note is still there
+                self.assertLess(self.tone(out, hertz / 4), 0.005)                    # one octave, not two
+                self.assertAlmostEqual(self.tone(self.run_synth(note, "sub", 50), hertz / 2),
+                                       self.tone(out, hertz / 2) / 2, delta=0.01)
+        self.assertEqual(set(self.run_synth([0.0] * 4096, "sub", 100)), {0.0})
+        hiss = [0.001 * math.sin(n) for n in range(self.RATE)]
+        self.assertLess(self.level([a - b for a, b in zip(self.run_synth(hiss, "sub", 100), hiss)]), 1e-5)
+
+    def test_drive(self):
+        quiet = self.run_synth(self.sine(220.0, 0.5, 0.001), "drive", 100)
+        self.assertAlmostEqual(self.tone(quiet, 220.0), 0.001 * 40 * 0.5, delta=0.0005)  # 40 times, at half the level
+        for amount in (1, 30, 100):
+            with self.subTest(amount):
+                out = self.run_synth(self.sine(220.0, 0.5), "drive", amount)
+                limit = self.LOUD * 2 / 3 * (1 - 0.005 * amount)
+                self.assertAlmostEqual(max(abs(v) for v in out), limit, delta=1e-6)
+                self.assertGreater(self.tone(out, 660.0), 0.2 * limit)   # squashed: odd overtones,
+                self.assertLess(self.tone(out, 440.0), 0.001)            # and no even ones
+
+    def test_wave_folder(self):
+        # under the level where it folds, it only amplifies (and rounds)
+        small = self.run_synth(self.sine(220.0, 0.5, 0.01), "fold", 20)
+        self.assertAlmostEqual(self.tone(small, 220.0), 0.01 * 4, delta=0.001)
+        crossings = []
+        for amount in (0, 10, 40, 100):
+            out = self.run_synth(self.sine(220.0, 0.5, 0.25), "fold", amount)
+            if amount:
+                self.assertAlmostEqual(max(abs(v) for v in out), self.LOUD * 2 / 3, delta=0.002)
+            crossings.append(sum(1 for a, b in zip(out, out[1:]) if a < 0 <= b))
+        self.assertEqual(crossings, sorted(crossings))        # the more, the more often it turns back
+        self.assertAlmostEqual(crossings[0], 110, delta=1)
+        self.assertGreater(crossings[-1], 5 * crossings[0])
+        self.assertFalse(any(math.isnan(v) for v in self.run_synth(self.sine(50.0, 0.2), "fold", 100)))
+
+    def test_chorus(self):
+        """A click comes out again twice, 6 to 12 and 12 to 18 ms later, each 0.6 of it at full amount."""
+        for amount in (100, 50):
+            click = [0.0] * 4096
+            click[100] = 0.5
+            out = self.run_synth(click, "chorus", amount)
+            self.assertEqual(out[100], 0.5)
+            near = out[100 + int(0.006 * self.RATE):100 + int(0.012 * self.RATE) + 2]
+            far = out[100 + int(0.012 * self.RATE) + 2:100 + int(0.018 * self.RATE) + 2]
+            # (not exactly: the delays move while the click passes)
+            self.assertAlmostEqual(sum(near), 0.5 * 0.006 * amount, delta=0.01)
+            self.assertAlmostEqual(sum(far), 0.5 * 0.006 * amount, delta=0.01)
+            self.assertEqual([v for v in out[101:100 + int(0.006 * self.RATE)] if v], [])
+        # the copies move: a steady tone gets louder and quieter
+        out = self.run_synth(self.sine(440.0, 2.0, 0.2), "chorus", 100)[self.RATE // 2:]
+        levels = [self.level(out[at:at + 441]) for at in range(0, len(out) - 441, 441)]
+        self.assertGreater(max(levels), 2 * min(levels))
+
+    def test_bit_crusher(self):
+        signal = self.sine(220.0, 0.2, 0.2)
+        counts = []
+        for bits in (1, 6, 11, 16):
+            step = self.LOUD / 256 * 2 ** (bits / 2)
+            out = self.run_synth(signal, "crush", bits, 0)
+            self.assertTrue(all(abs(v / step - round(v / step)) < 1e-3 for v in out), bits)
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(out, signal)), step / 2 + 1e-6)
+            counts.append(len(set(out)))
+        self.assertEqual(counts, sorted(counts, reverse=True))
+        self.assertEqual(counts[-1], 3)  # at the end: nothing, or a loud note's level up or down
+
+    def test_sample_rate_reducer(self):
+        signal = self.sine(220.0, 0.5, 0.2)
+        for rate in (1, 8, 24, 50):
+            out = self.run_synth(signal, "crush", 0, rate)
+            fresh = sum(1 for a, b in zip(out, out[1:]) if a != b)
+            self.assertAlmostEqual(fresh / 0.5, self.RATE * 2 ** (-rate / 8), delta=0.02 * self.RATE * 2 ** (-rate / 8) + 4)
+            self.assertTrue(set(out) <= {ctypes.c_float(v).value for v in signal} | {0.0})  # kept, not changed
+
+    def test_filter(self):
+        """A low-pass of 12 dB an octave from 30 Hz to 10 kHz; the resonance is a peak at the cutoff."""
+        for cutoff in (0, 40, 80):
+            with self.subTest(cutoff=cutoff):
+                hertz = 30 * 2 ** (cutoff * 0.085)
+                for times, expect in ((0.25, 0.0), (1, -3.0), (4, -24.0)):
+                    out = self.run_synth(self.sine(hertz * times, 1.0, 0.1), "filter", cutoff, 0, 0, 0)
+                    self.assertAlmostEqual(self.decibels(out, hertz * times, 0.1), expect, delta=0.8)
+        hertz = 30 * 2 ** (50 * 0.085)
+        peaks = [self.decibels(self.run_synth(self.sine(hertz, 1.0, 0.01), "filter", 50, resonance, 0, 0), hertz, 0.01)
+                 for resonance in (0, 50, 75, 100)]
+        self.assertEqual(peaks, sorted(peaks))
+        self.assertAlmostEqual(peaks[-1], 20.0, delta=1.0)
+        below = self.run_synth(self.sine(hertz / 8, 1.0, 0.01), "filter", 50, 100, 0, 0)
+        self.assertAlmostEqual(self.decibels(below, hertz / 8, 0.01), -8.0, delta=0.5)  # less of the rest
+
+    def test_filter_envelope(self):
+        """The louder the input, the further the cutoff moves: up, or with a negative setting down."""
+        hertz = 30 * 2 ** (80 * 0.085)  # where the cutoff is at 80
+
+        def passed(cutoff: int, envelope: int, level: float) -> float:
+            return self.decibels(self.run_synth(self.sine(hertz, 1.0, level), "filter", cutoff, 0, envelope, 0), hertz, level)
+        self.assertLess(passed(40, 50, 0.002), -40)       # quiet: the filter stays shut
+        self.assertGreater(passed(40, 50, 0.25), -1.5)    # loud: wide open
+        self.assertLess(passed(40, 10, 0.25), -15)        # a fifth of the way: 20 steps of the cutoff
+        self.assertGreater(passed(40, 10, 0.25), passed(40, 0, 0.25) + 10)
+        self.assertGreater(passed(100, -50, 0.002), -1.5) # and the other way round
+        self.assertLess(passed(100, -50, 0.25), -40)
+
+    def test_filter_lfo(self):
+        hertz = 30 * 2 ** (50 * 0.085)
+        signal = self.sine(4 * hertz, 4.0, 0.1)
+
+        def levels(lfo: int) -> list[float]:
+            out = self.run_synth(signal, "filter", 50, 0, 0, lfo)
+            return [self.level(out[at:at + 441]) for at in range(self.RATE // 2, len(out) - 441, 441)]
+        steady = levels(0)
+        self.assertLess(max(steady) / min(steady), 1.01)
+        for lfo, cycles in ((23, 0.1 * 200 ** (22 / 49)), (36, 0.1 * 200 ** (35 / 49))):
+            with self.subTest(lfo):
+                moving = levels(lfo)
+                self.assertGreater(max(moving) / min(moving), 20)  # two octaves each way: from -48 dB to 0
+                middle = math.sqrt(max(moving) * min(moving))
+                rises = sum(1 for a, b in zip(moving, moving[1:]) if a < middle <= b)
+                self.assertAlmostEqual(rises / 3.5, cycles, delta=0.15 * cycles + 0.3)
+        # negative: the same rate, but a random place that is kept until the next one
+        held = levels(-36)
+        self.assertGreater(max(held) / min(held), 5)
+        jumps = sum(1 for a, b in zip(held, held[1:]) if abs(math.log(b / a)) > 0.05)
+        self.assertLess(jumps, len(held) / 2)
+
+    def test_filter_stays_within_limits(self):
+        """Full-scale noise, everything moving, at any setting: nothing above full scale, nothing unsteady."""
+        noise = [((n * 1103515245 + 12345) * (n + 7) >> 9) % 2001 / 1000 - 1 for n in range(self.RATE // 4)]
+        for cutoff in (0, 35, 70, 99, 100):
+            for resonance in (0, 100):
+                for envelope, lfo in ((0, 0), (50, 50), (-50, -50)):
+                    out = self.run_synth(noise, "filter", cutoff, resonance, envelope, lfo)
+                    self.assertFalse(any(math.isnan(v) for v in out))
+                    self.assertLessEqual(max(abs(v) for v in out), 1.0, (cutoff, resonance, envelope, lfo))
+
 
 class KnobMenuTest(unittest.TestCase):
     """The picture of pitch-knob's menu, drawn by the mod's own code compiled for this computer."""
 
     WIDTH, HEIGHT = 128, 32
     MIDDLE = (21, 49, 78, 106)
-    SHORT = ("Lo", "Mid", "Hi", "Pit", "Fbk", "RM", "Vol")
+    SHORT = ("Lo", "Mid", "Hi", "Pit", "Fbk", "RM", "Vol", "Sub", "Drv", "Fld", "Cho", "Bit", "Dec", "Cut", "Res",
+             "Env", "LFO")
 
     @classmethod
     def setUpClass(cls):
@@ -878,7 +1055,8 @@ class KnobMenuTest(unittest.TestCase):
 
     def test_menu(self):
         for selected in (-1, 0, 1, 2, 3):
-            for functions in ([3, 4, 5, 6], [0, 1, 2, 6], [6, 6, 6, 6], [1, 1, 5, 0]):
+            for functions in ([3, 4, 5, 6], [0, 1, 2, 6], [6, 6, 6, 6], [1, 1, 5, 0], [7, 8, 9, 10], [11, 12, 13, 14],
+                              [15, 16, 12, 7]):
                 rows = self.menu(functions, selected)
                 # the title bar, and room around everything else
                 self.assertTrue(all(row[0] == row[-1] == "#" for row in rows[:9]))
@@ -898,13 +1076,14 @@ class KnobMenuTest(unittest.TestCase):
 
     def test_menu_names_what_the_turned_knob_sets(self):
         bottoms = set()
-        for function in range(7):
+        for function in range(len(self.SHORT)):
             rows = self.menu([function, 3, 3, 3], 0)
+            self.assertTrue(all(row[0] == row[-1] == "." for row in rows[9:]), function)  # the name fits
             bottom = tuple(rows[22:31])
             self.assertIn("#", "".join(bottom))
             self.assertEqual(tuple(self.menu([3, 3, function, 3], 2)[22:31]), bottom)  # whichever knob it is
             bottoms.add(bottom)
-        self.assertEqual(len(bottoms), 7)
+        self.assertEqual(len(bottoms), len(self.SHORT))
         # the title names the knob
         titles = {tuple(self.menu([3, 4, 5, 6], selected)[:9]) for selected in (-1, 0, 1, 2, 3)}
         self.assertEqual(len(titles), 5)

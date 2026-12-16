@@ -13,6 +13,16 @@ enum {
     KNOB_FBK, /* its feedback, */
     KNOB_RM,  /* ring modulator */
     KNOB_VOL, /* ... and the master volume */
+    KNOB_SUB, /* the mod's again, in the order the signal passes them (Pit, Fbk and RM are after Fld and Cho): */
+    KNOB_DRV, /* sub oscillator, drive, */
+    KNOB_FLD, /* wave folder, */
+    KNOB_CHO, /* chorus, */
+    KNOB_BIT, /* bit crusher, */
+    KNOB_DEC, /* sample rate reducer, */
+    KNOB_CUT, /* and a filter: cutoff, */
+    KNOB_RES, /* resonance, */
+    KNOB_ENV, /* how far the loudness moves the cutoff */
+    KNOB_LFO, /* and how fast an LFO does */
     KNOB_FUNCTIONS
 };
 

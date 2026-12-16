@@ -1,17 +1,32 @@
-description = "A pitch shifter, its feedback and a ring modulator; a menu chooses what the OUTPUT screen's knobs set"
+description = "A pitch shifter, a ring modulator and a synthesizer's filter and wave shapers; a menu chooses what the OUTPUT screen's knobs set"
 
-# The three are always there, whatever the patch holds: they work on the input before the first effect.
-#   Pit  semitones, -24..24.
+# All of it is always there, whatever the patch holds: it works on the input before the first effect, in
+# this order. Each one does nothing at 0 (Cut: at 100), and then the signal passes unchanged and undelayed.
+#   Drv  drive, 0..100: up to 40 times louder into a soft limit.
+#   Fld  wave folder, 0..100: up to 16 times louder, and what goes over the top is folded back down.
+#   Sub  sub oscillator, 0..100: a square wave an octave below the note played (one note at a time).
+#   Pit  pitch shift in semitones, -24..24.
 #   Fbk  -50..50: how much of the shifter's output comes back into it 186 ms later, so that every repeat
 #        is shifted once more. Negative: upside down. At 50 a repeat has 98 % of the one before.
+#   Cho  chorus, 0..100: two copies 9 and 15 ms late, slowly moving, up to 0.6 of the signal each.
 #   RM   ring modulator: 1..50 a sine from 1 Hz to 2 kHz, -1..-50 a square wave.
-# With all three at 0 the signal passes unchanged and without delay.
+#   Bit  bit crusher, 0..16: ever coarser steps, at 16 only "nothing" and "loud" are left.
+#   Dec  sample rate reducer, 0..50: from 44100 samples a second down to 580.
+#   Cut  cutoff of a low-pass filter (12 dB an octave), 0..99: 30 Hz to 10 kHz; 100: no filter.
+#   Res  its resonance, 0..100: a peak at the cutoff, up to 25 times, and less of what is below it.
+#   Env  -50..50: how far playing loud moves the cutoff up (or, negative, down): at 50 all the way.
+#   LFO  1..50: a sine of 0.1 to 20 Hz moves the cutoff two octaves each way; -1..-50: at that rate, a
+#        random place each time (sample and hold).
+# Drv, Fld, Bit and Env go by the level of a loud note, taken to be a quarter of full scale (SYNTH_LOUD in
+# synth.h). Env and LFO need Cut below 100 to move it upwards. None of this is counted in the firmware's
+# limit on what a patch may hold.
 #
 # The OUTPUT screen (turn a knob on a playing screen) has four knobs. At power-on they set Pit, Fbk, RM and
 # the master volume. Hold SETTING for the knob menu: it shows what each knob sets, and turning a knob gives
-# it the next of Lo, Mid, Hi (the output equaliser), Pit, Fbk, RM and Vol. SETTING or any other key closes
-# it. A setting that no knob has keeps its value. The choice is not saved: it is as above after power-on.
-sources = ["pitch.c", "shift.c", "ring.c", "output.c", "menu.c", "screen.c"]
+# it the next of Lo, Mid, Hi (the output equaliser), Pit, Fbk, RM, Vol, Sub, Drv, Fld, Cho, Bit, Dec, Cut,
+# Res, Env and LFO. SETTING or any other key closes it. A setting that no knob has keeps its value. Neither
+# the choice nor the settings are saved: after power-on all is as above and off.
+sources = ["pitch.c", "shift.c", "ring.c", "synth.c", "output.c", "menu.c", "screen.c"]
 
 [defines]
 PITCH_RANGE = "24"    # semitones up and down, at most 24

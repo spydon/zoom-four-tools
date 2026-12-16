@@ -21,7 +21,11 @@ or from Zoom's updater; this folder holds addresses, hashes, tools and mod sourc
   in use), hooks on far-call stubs work, key 0 is SETTING, and a mod can draw: its own pictures and with
   the firmware's routines ([Display](#display)). (A first version took event 25 where `ui_mode()` and
   `ui_screen()` are 0: that is the effect edit screen, and the first knob went dead there. A later one
-  patched the screen's pictures of the names, which worked too.)
+  patched the screen's pictures of the names, which worked too.) Anti-feedback works as before with it.
+- **Written to that A1, not yet confirmed:** the ten synthesizer functions `pitch-knob` got after that
+  (sub oscillator, drive, wave folder, chorus, bit crusher, sample rate reducer, and a filter's cutoff,
+  resonance, envelope and LFO; 61 KB of the mod area), so neither how much time they take in the audio
+  interrupt nor whether the level they take for a loud note fits a guitar.
 - `knob-remap` and the kinds of hook that move instructions have not run on a pedal. **Nothing has touched
   a G1 or B1.**
 - Everything below was read from the images, no board was opened. "Inferred" marks what was not seen
@@ -89,9 +93,10 @@ cd ../zoom-four-updater
 - Order of tests on a pedal: `noop` (done on the A1), then `knob-remap` as shipped: the four knobs act
   mirrored, which shows that hooks work and that the knob path below is right.
 - `pitch-knob`: turn a knob on a playing screen; the OUTPUT screen shows `Pit`, `Fbk`, `RM` and `Vol`, and
-  the knobs set them (what they do: `mods/pitch-knob/mod.toml`). Hold SETTING for 0.6 s: the knob menu
-  shows what each knob sets, turning a knob changes it, SETTING or any key closes it. A short press of
-  SETTING must still open the SETTING menu.
+  the knobs set them. Hold SETTING for 0.6 s: the knob menu shows what each knob sets, turning a knob gives
+  it the next of 17 things (what they do: `mods/pitch-knob/mod.toml`), SETTING or any key closes it. A
+  short press of SETTING must still open the SETTING menu. Listen for crackling with a full patch and
+  several of the mod's functions on: that would be the audio interrupt running out of time.
 
 ## Mods
 
@@ -305,8 +310,10 @@ software interrupts `g_Swi_AudioProcess`, `g_Swi_EDMA`, `g_Swi_UsbInterrupt`; `H
   the context's second word, which is `audio_buffer`, and its own data from the entry's words 1 to 3.
 - Both calls go through far-call stubs. A hook on `audio_context_stub` runs before each slot with the
   slot's entry as argument: `pitch-knob` works on `audio_buffer` when that is `effect_slots` itself (a
-  pitch shifter from a delay line with two cross-faded taps, its output fed back 186 ms later, then a
-  ring modulator: `shift.c`, `ring.c`, tested on the computer). Its delay lines take 48 KB of the mod area.
+  pitch shifter from a delay line with two cross-faded taps, its output fed back 186 ms later, a ring
+  modulator, and around them a synthesizer's wave shapers and filter: `shift.c`, `ring.c`, `synth.c`,
+  tested on the computer). Its delay lines take 48 KB of the mod area. The code only multiplies, adds and
+  compares floats: nothing from a library runs in the interrupt.
   Other code calls `audio_context` directly or through another stub and is not affected.
 - Not known: the context table's fields, the slot entry's fields, how much time a block has left.
 
@@ -357,7 +364,7 @@ MID and Hi less 50), the title, the four names and the four knobs. `output_param
 are pictures of 6 rows, not text (renaming a parameter in `output_params` changed nothing):
 `output_lo_label`, `output_mid_label` and `output_hi_label` are 9, 12 and 7 columns. `pitch-knob` replaces
 both routines: each knob sets what the knob menu gave it, one of the firmware's four or one of its own
-three, and the screen shows those, drawn with the firmware's routines.
+thirteen, and the screen shows those, drawn with the firmware's routines.
 
 ### Display
 
@@ -374,7 +381,8 @@ three, and the screen shows those, drawn with the firmware's routines.
   the screen (one routine per screen) and the pop-ups such as OUTPUT, and sends it inside `g_GateMutex_SPI`.
   The main task takes the same semaphore where it draws. `ui_refresh(1)` asks for the whole screen again.
 - On battery power `lcd_send` shows a picture of its own 3 s after the last `ui_activity(0)`, which the
-  main loop's handler calls for every event (inferred: display saving; not tried).
+  main loop's handler calls for every event (inferred: display saving). The knob menu, which calls
+  `ui_activity(0)` before it draws, stays on the display past that time (seen on the A1).
 - A mod that wants the display to itself (the knob menu): take the semaphore, make a 512-byte picture
   (`pitch-knob/screen.c` has a 5 × 7 font; tested on the computer), `lcd_picture`, `lcd_send`, and at the
   end give the semaphore back and call `ui_refresh(1)`.
@@ -441,13 +449,13 @@ it from `model_flags`).
 
 ## Files
 
-| Path                                            | What                                                                                          |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `base/*.toml`                                   | one per stock main program: layout, hashes, sections, RAM, mod area, symbols                  |
-| `tools/zfw.py`                                  | the tool (Python 3.11+, standard library; reads updater zips through `../zoom-four-updater`)  |
-| `tools/build-toolchain.sh`                      | builds the cross toolchain into `toolchain/`                                                  |
-| `sdk/zoom.h`                                    | what mod code can call                                                                        |
-| `mods/noop`, `mods/knob-remap`, `mods/a1-model` | example mods; `a1-model` lets the 2.00 program start on an A1 or A1X                          |
-| `mods/pitch-knob`                               | pitch shift, its feedback and a ring modulator for every patch; a menu gives the OUTPUT knobs |
-| `test_zfw.py`                                   | tests, run for each base; skipped where a stock image or the toolchain is missing             |
-| `build/`, `toolchain/`                          | generated, not in git                                                                         |
+| Path                                            | What                                                                                           |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `base/*.toml`                                   | one per stock main program: layout, hashes, sections, RAM, mod area, symbols                   |
+| `tools/zfw.py`                                  | the tool (Python 3.11+, standard library; reads updater zips through `../zoom-four-updater`)   |
+| `tools/build-toolchain.sh`                      | builds the cross toolchain into `toolchain/`                                                   |
+| `sdk/zoom.h`                                    | what mod code can call                                                                         |
+| `mods/noop`, `mods/knob-remap`, `mods/a1-model` | example mods; `a1-model` lets the 2.00 program start on an A1 or A1X                           |
+| `mods/pitch-knob`                               | pitch shift, ring modulator and synth functions for every patch; a menu gives the OUTPUT knobs |
+| `test_zfw.py`                                   | tests, run for each base; skipped where a stock image or the toolchain is missing              |
+| `build/`, `toolchain/`                          | generated, not in git                                                                          |
