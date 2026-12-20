@@ -1,3 +1,17 @@
 /backup/
 /zoom-four-updater/downloads/
 __pycache__/
+
+# Zoom's own files: kept on disk, never in git (SHA256SUMS next to them lists what they are)
+*.zd2
+*.ZD2
+/effects/*.lst
+/zoom-four-updater/backups/*.bin
+
+# Zoom's factory patches
+/patches/*-AG_*.zptc
+/patches/*-EVn_*.zptc
+/patches/*-Hm_*.zptc
+/patches/*-Sax_*.zptc
+/patches/*-Tp_*.zptc
+/patches/*-Vn_*.zptc

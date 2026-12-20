@@ -1,6 +1,7 @@
 # Effects
 
-Effects (`.zd2`) for the Zoom A1 FOUR: 163 in all. An effect is the program that makes a sound; a patch in
+Effects (`.zd2`) for the Zoom A1 FOUR: 163 in all. They are Zoom's, so the files are not in git; `SHA256SUMS`
+identifies them. An effect is the program that makes a sound; a patch in
 `../patches/` is a chain of effects with their settings, and only works if every effect it uses is installed.
 
 Files are named `<NAME>_<version>.zd2` (`COMP_130.zd2` is version 1.30). Inside each file, the header starts with
@@ -8,7 +9,7 @@ Files are named `<NAME>_<version>.zd2` (`COMP_130.zd2` is version 1.30). Inside 
 
 **On pedal** marks the 82 effects that were installed on the pedal on 2026-12-05 (copied from the
 pedal itself). The other 81 came from an effect library and are not installed. The library
-also had `AllZDL7_2.lst` and `ModelVersion7_2.lst`, which are kept here.
+also had `AllZDL7_2.lst` and `ModelVersion7_2.lst`.
 
 | Category               | Effects | On pedal |
 | ---------------------- | ------- | -------- |

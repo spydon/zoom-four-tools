@@ -16,8 +16,8 @@ research notes on what is publicly known about the firmware (compiled 2026-12-15
   bootloader.
 - **There is no firmware to install on an A1 FOUR.** Zoom has not published an updater for it; 1.01 is both what
   the pedal reports and what Zoom's channel lists as current. For the A1 the tool offers `backup` and `restore`.
-- Zoom's update guide forbids reverse engineering the software. Nothing of Zoom's is redistributed by the script:
-  it reads the package you download from Zoom.
+- Zoom's update guide forbids reverse engineering the software. Nothing of Zoom's is redistributed here:
+  the script reads the package you download from Zoom, and `backups/` holds only the checksum of the A1's 1.01.
 
 ## zoom_four_updater.py
 
@@ -192,7 +192,8 @@ Zoom offers the firmware and Guitar Lab only for Windows and macOS. The proven o
    device passed through, running the official updater.
 2. A Windows PC or Mac.
 
-Don't flash through Wine (see Risks). `zoom_four_updater.py` is the untested native alternative.
+Don't flash through Wine (see Risks). `zoom_four_updater.py` is the native alternative; see [Status](#status) for
+what has been tested.
 
 For effects and patches, Linux-native tools already exist: zoom-zt2 and ToneLib-Zoom.
 
